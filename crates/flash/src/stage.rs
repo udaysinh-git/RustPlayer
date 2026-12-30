@@ -679,8 +679,9 @@ fn populate(vm: &mut Vm, id: Id) {
 
 fn class_for(vm: &mut Vm, id: Id) -> Res<ClassId> {
     let (library, character, kind) = {
-        let node = host(vm).node(id);
-        (host(vm).library(id), node.character, node.kind)
+        let player = host(vm);
+        let node = player.node(id);
+        (player.library(id), node.character, node.kind)
     };
     let default = vm.native_class(match kind {
         Kind::Shape => "Shape",

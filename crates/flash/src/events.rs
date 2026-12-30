@@ -21,12 +21,12 @@ struct EventClass {
     name: &'static str,
     base: &'static str,
     /// Constructor arguments after type, bubbles and cancelable.
-    fields: &'static [(&'static str, Default)],
+    fields: &'static [(&'static str, Start)],
     constants: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Clone, Copy)]
-enum Default {
+enum Start {
     Null,
     Text,
     Number(f64),
@@ -34,9 +34,9 @@ enum Default {
     Bool(bool),
 }
 
-use Default::{Bool, Int, Null, Number, Text};
+use Start::{Bool, Int, Null, Number, Text};
 
-const MOUSE: &[(&str, Default)] = &[
+const MOUSE: &[(&str, Start)] = &[
     ("localX", Number(f64::NAN)),
     ("localY", Number(f64::NAN)),
     ("relatedObject", Null),

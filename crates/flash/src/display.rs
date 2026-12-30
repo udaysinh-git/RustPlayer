@@ -4,7 +4,7 @@ use rp_avm2::builtins::{arg, int_arg, nothing, number_arg, object_to_string, tex
 use rp_avm2::{Kind as Type, Native, NativeFn, Res, Str, Value, Vm};
 
 use crate::geom::{self, concat, invert, make, read_color, read_matrix, write_color, write_matrix};
-use crate::stage::{self, Id, Kind, Node, Pose, host, node_of};
+use crate::stage::{self, Id, Node, Pose, host, node_of};
 
 /// Pixels to whole twips.
 fn to_twips(n: f64) -> f32 {
