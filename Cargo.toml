@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+rp-core = { path = "crates/core" }
+rp-swf = { path = "crates/swf" }
+rp-flash = { path = "crates/flash" }
+rp-chip8 = { path = "crates/chip8" }
+
+# Drawing is slow without optimisation, even while debugging our own code.
+[profile.dev.package."*"]
+opt-level = 3
