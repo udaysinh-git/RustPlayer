@@ -1,12 +1,11 @@
 //! Decodes and runs bytecode.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
 use crate::abc::{Exception, Reader, Trait, TraitKind};
 use crate::builtins::xml;
-use crate::value::{Key, Str, Value, wrap_i32};
+use crate::value::{HashMap, Key, Str, Value, wrap_i32};
 use crate::vm::{
     Code, Func, Kind, Native, PUBLIC, Prop, PropName, Res, Scope, Throw, Unit, Vm, pool,
 };
@@ -48,7 +47,7 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
     let body = unit.abc.bodies.get(&method).ok_or("a script function has no code")?;
     let bad = |e: rp_core::Error| e.0;
     let length = body.code.len();
-    let mut at: HashMap<u32, u32> = HashMap::new();
+    let mut at: HashMap<u32, u32> = HashMap::default();
     let (mut ops, mut offsets, mut switches) = (Vec::new(), Vec::new(), Vec::new());
     let mut work: Vec<u32> = body.exceptions.iter().map(|e| e.target).collect();
     // Taken from the end, so the start of the function becomes instruction 0.
@@ -204,7 +203,7 @@ impl Vm {
             }
         };
         let info = pool(&unit.abc.methods, method)?;
-        let mut locals = Vec::with_capacity(code.locals.max(1));
+        let mut locals = self.spare_values.pop().unwrap_or_default();
         let this = match this {
             Value::Undefined | Value::Null => {
                 func.scope.first().map(|s| s.value.clone()).unwrap_or(Value::Null)
@@ -261,8 +260,8 @@ impl Vm {
             func,
             method,
             locals,
-            stack: Vec::with_capacity(8),
-            scopes: Vec::new(),
+            stack: self.spare_values.pop().unwrap_or_default(),
+            scopes: self.spare_scopes.pop().unwrap_or_default(),
             pc: 0,
             outer_space: None,
         };
@@ -298,8 +297,17 @@ impl Vm {
                 Err(fatal) => break Err(fatal),
             }
         };
-        if let Some(space) = frame.outer_space {
+        if let Some(space) = frame.outer_space.take() {
             self.xml.default_space = space;
+        }
+        // Keep the memory for the next call.
+        if self.spare_scopes.len() < 64 {
+            let Frame { mut locals, mut stack, mut scopes, .. } = frame;
+            locals.clear();
+            stack.clear();
+            scopes.clear();
+            self.spare_values.extend([locals, stack]);
+            self.spare_scopes.push(scopes);
         }
         result
     }

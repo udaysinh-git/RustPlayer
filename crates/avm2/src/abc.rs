@@ -1,10 +1,9 @@
 //! Reads ActionScript 3 bytecode (ABC) files.
 
-use std::collections::HashMap;
 
 use rp_core::{Error, Result};
 
-use crate::value::Str;
+use crate::value::{HashMap, Str};
 
 pub struct Abc {
     pub ints: Vec<i32>,
@@ -300,7 +299,7 @@ pub fn parse(data: &[u8]) -> Result<Abc> {
         classes.push(Init { method: r.u30()?, traits: r.traits()? });
     }
     let scripts = r.list(|r| Ok(Init { method: r.u30()?, traits: r.traits()? }))?;
-    let mut bodies = HashMap::new();
+    let mut bodies = HashMap::default();
     for _ in 0..r.u30()? {
         let method = r.u30()?;
         r.u30()?; // Stack size. Our stack grows as needed.

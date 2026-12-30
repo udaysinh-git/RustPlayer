@@ -1,10 +1,10 @@
 //! flash.display classes.
 
-use rp_avm2::builtins::{arg, int_arg, nothing, number_arg, object_to_string, text_arg};
+use rp_avm2::builtins::{arg, int_arg, number_arg, object_to_string, text_arg};
 use rp_avm2::{Kind as Type, Native, NativeFn, Res, Str, Value, Vm};
 
 use crate::geom::{self, concat, invert, make, read_color, read_matrix, write_color, write_matrix};
-use crate::stage::{self, Id, Node, Pose, host, node_of, set_playing};
+use crate::stage::{self, Frames, Id, Node, Pose, Scene, host, node_of, set_playing};
 
 /// Pixels to whole twips.
 fn to_twips(n: f64) -> f32 {
@@ -923,19 +923,30 @@ fn register_container(vm: &mut Vm) {
 
 // ----- Movie clips -----
 
-/// Frame number, counted from 1, for a frame number or label.
-fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<i64> {
+/// Frame number, counted from 1, for a frame number or label. Numbers count
+/// from the start of the scene, by default the current one.
+fn find_frame(vm: &mut Vm, id: Id, value: &Value, scene: Option<&Str>) -> Res<i64> {
+    let clip = host(vm).node(id).clip.as_ref();
+    let Some((frames, now)) = clip.map(|c| (c.frames.clone(), c.frame)) else { return Ok(1) };
+    let scenes = frames.scenes();
+    let place = match scene {
+        Some(name) => scenes.iter().find(|s| s.name == *name),
+        None => scenes.get(frames.scene_at(now)),
+    };
+    let Some(place) = place else {
+        let message = format!("Scene {} was not found.", scene.map_or("", |s| &**s));
+        return Err(vm.error("ArgumentError", 2108, &message));
+    };
     let number = match value {
         Value::Str(text) => {
-            let clip = host(vm).node(id).clip.as_ref();
-            let labels = clip.map(|c| c.frames.clone());
-            let label = labels.iter().flat_map(|f| &f.labels).find(|(_, l)| l == text);
-            if let Some((frame, _)) = label {
+            let inside = |f: usize| scene.is_none() || (place.first..place.first + place.len).contains(&f);
+            if let Some((frame, _)) = frames.labels.iter().find(|(f, l)| l == text && inside(*f)) {
                 return Ok(*frame as i64 + 1);
             }
             let number = rp_avm2::value::parse_number(text);
             if number.is_nan() || text.is_empty() {
-                let name = host(vm).node(id).name.clone().unwrap_or_else(|| Str::new(""));
+                let own = host(vm).node(id).name.clone().unwrap_or_else(|| Str::new(""));
+                let name = scene.unwrap_or(&own);
                 let message = format!("Frame label {text} not found in scene {name}.");
                 return Err(vm.error("ArgumentError", 2109, &message));
             }
@@ -943,7 +954,8 @@ fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<i64> {
         }
         _ => vm.to_number(value)?,
     };
-    Ok(number as i64)
+    let number = number as i64;
+    Ok(if number == 0 { 0 } else { number.saturating_add(place.first as i64) })
 }
 
 fn go(vm: &mut Vm, this: &Value, args: &[Value], play: bool) -> Res<Value> {
@@ -952,11 +964,25 @@ fn go(vm: &mut Vm, this: &Value, args: &[Value], play: bool) -> Res<Value> {
         let message = "Argument count mismatch. Expected 1, got 0.";
         return Err(vm.error("ArgumentError", 1063, message));
     }
-    let frame = find_frame(vm, id, &args[0])?;
+    let scene = match args.get(1) {
+        Some(scene) if !scene.is_nothing() => Some(vm.to_str(scene)?),
+        _ => None,
+    };
+    let frame = find_frame(vm, id, &args[0], scene.as_ref())?;
     if frame == 0 && stage::is_running(vm, id) {
         return Ok(Value::Undefined);
     }
     stage::goto(vm, id, (frame - 1).max(0) as usize, play)?;
+    Ok(Value::Undefined)
+}
+
+fn step_scene(vm: &mut Vm, this: &Value, by: i32) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let Some(clip) = &host(vm).node(id).clip else { return Ok(Value::Undefined) };
+    let scenes = clip.frames.scenes();
+    let wanted = clip.frames.scene_at(clip.frame).saturating_add_signed(by as isize);
+    let first = scenes[wanted.min(scenes.len() - 1)].first;
+    stage::goto(vm, id, first, true)?;
     Ok(Value::Undefined)
 }
 
@@ -996,12 +1022,48 @@ fn new_label(vm: &mut Vm, frame: usize, name: &Str) -> Value {
     Value::Object(label)
 }
 
+fn labels_of(vm: &mut Vm, frames: &Frames, scene: &Scene) -> Value {
+    let inside = scene.first..scene.first + scene.len;
+    let labels = frames.labels.iter().filter(|(frame, _)| inside.contains(frame));
+    let labels = labels.map(|(frame, name)| new_label(vm, *frame - scene.first, name)).collect();
+    vm.new_array(labels)
+}
+
 fn labels(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
-    let Some(clip) = &host(vm).node(id).clip else { return Ok(vm.new_array(Vec::new())) };
-    let frames = clip.frames.clone();
-    let labels = frames.labels.iter().map(|(frame, name)| new_label(vm, *frame, name)).collect();
-    Ok(vm.new_array(labels))
+    let clip = host(vm).node(id).clip.as_ref();
+    let Some((frames, now)) = clip.map(|c| (c.frames.clone(), c.frame)) else {
+        return Ok(vm.new_array(Vec::new()));
+    };
+    Ok(labels_of(vm, &frames, &frames.scenes()[frames.scene_at(now)]))
+}
+
+fn new_scene(vm: &mut Vm, frames: &Frames, scene: &Scene) -> Value {
+    let object = vm.alloc(vm.native_class("Scene"));
+    let labels = labels_of(vm, frames, scene);
+    vm.get_mut(object).slots = vec![Value::Str(scene.name.clone()), labels, scene.len.into()];
+    Value::Object(object)
+}
+
+fn current_scene(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let clip = host(vm).node(id).clip.as_ref();
+    let Some((frames, now)) = clip.map(|c| (c.frames.clone(), c.frame)) else {
+        return Ok(Value::Null);
+    };
+    Ok(new_scene(vm, &frames, &frames.scenes()[frames.scene_at(now)]))
+}
+
+fn all_scenes(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let frames = host(vm).node(id).clip.as_ref().map(|c| c.frames.clone());
+    let mut scenes = Vec::new();
+    for scene in frames.iter().flat_map(|f| f.scenes()) {
+        if let Some(frames) = &frames {
+            scenes.push(new_scene(vm, frames, &scene));
+        }
+    }
+    Ok(vm.new_array(scenes))
 }
 
 fn frame_number(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
@@ -1012,14 +1074,6 @@ fn frame_number(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
 fn frame_count(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
     Ok(host(vm).node(id).clip.as_ref().map_or(1, |c| c.frames.len()).into())
-}
-
-fn scene(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
-    let scene = vm.alloc(vm.native_class("Scene"));
-    let labels = labels(vm, this, args)?;
-    let count = frame_count(vm, this, args)?;
-    vm.get_mut(scene).slots = vec![Value::str("Scene 1"), labels, count];
-    Ok(Value::Object(scene))
 }
 
 fn register_clip(vm: &mut Vm) {
@@ -1057,11 +1111,8 @@ fn register_clip(vm: &mut Vm) {
             Ok(label.map_or(Value::Null, |(_, l)| Value::Str(l.clone())))
         })
         .getter("currentLabels", labels)
-        .getter("currentScene", scene)
-        .getter("scenes", |vm, this, args| {
-            let scene = scene(vm, this, args)?;
-            Ok(vm.new_array(vec![scene]))
-        })
+        .getter("currentScene", current_scene)
+        .getter("scenes", all_scenes)
         .method("play", |vm, this, _| {
             let id = this_id(vm, this)?;
             set_playing(vm, id, true);
@@ -1079,8 +1130,8 @@ fn register_clip(vm: &mut Vm) {
         .method("gotoAndStop", |vm, t, a| go(vm, t, a, false))
         .method("nextFrame", |vm, t, _| step(vm, t, 1))
         .method("prevFrame", |vm, t, _| step(vm, t, -1))
-        .method("nextScene", nothing)
-        .method("prevScene", nothing)
+        .method("nextScene", |vm, t, _| step_scene(vm, t, 1))
+        .method("prevScene", |vm, t, _| step_scene(vm, t, -1))
         .method("addFrameScript", add_frame_script)
         .build();
 }

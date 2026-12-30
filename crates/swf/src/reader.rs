@@ -54,6 +54,19 @@ impl<'a> Reader<'a> {
     }
 
     /// Text that ends with a zero byte.
+    /// A number stored in as few bytes as it needs, seven bits in each.
+    pub fn packed(&mut self) -> Result<u32> {
+        let mut value = 0;
+        for shift in (0..35).step_by(7) {
+            let byte = self.u8()? as u32;
+            value |= (byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
     pub fn string(&mut self) -> Result<String> {
         let mut bytes = Vec::new();
         loop {
