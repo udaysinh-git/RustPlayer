@@ -319,7 +319,7 @@ impl Vm {
         let mut attribute = name.attribute;
         let mut own_ns = None;
         let key = match &name.name {
-            Some(name) => Key::from_str(name),
+            Some(name) => Key::from_text(name),
             None => {
                 let value = frame.pop();
                 if let Value::Object(o) = &value
@@ -330,7 +330,7 @@ impl Vm {
                     if let Some(uri) = uri {
                         own_ns = Some(self.namespace(crate::vm::NsKind::Public, &uri));
                     }
-                    Key::from_str(&local)
+                    Key::from_text(&local)
                 } else {
                     self.to_key(&value)?
                 }
@@ -370,8 +370,8 @@ impl Vm {
             Value::Number(n) if *n >= 0.0 && *n < u32::MAX as f64 && n.fract() == 0.0 => {
                 Key::Index(*n as u32)
             }
-            Value::Str(s) => Key::from_str(s),
-            _ => Key::from_str(&self.to_str(value)?),
+            Value::Str(s) => Key::from_text(s),
+            _ => Key::from_text(&self.to_str(value)?),
         })
     }
 
@@ -800,7 +800,7 @@ impl Vm {
                 0x55 => {
                     let items = f.pop_many(op.a.saturating_mul(2));
                     let object = self.new_object();
-                    for pair in items.chunks_exact(2) {
+                    for pair in items.as_chunks::<2>().0 {
                         let key = self.to_key(&pair[0])?;
                         self.get_mut(object).table_mut().set(key, pair[1].clone());
                     }

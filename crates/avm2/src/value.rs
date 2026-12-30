@@ -289,7 +289,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub fn from_str(text: &Str) -> Key {
+    pub fn from_text(text: &Str) -> Key {
         match parse_index(text) {
             Some(index) => Key::Index(index),
             None => Key::Str(text.clone()),

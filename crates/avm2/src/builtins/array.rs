@@ -579,7 +579,7 @@ fn sort_on(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     };
     let mut fields = Vec::new();
     for (name, option) in names.iter().zip(&options) {
-        let name = PropName::new(std::rc::Rc::new([crate::vm::PUBLIC]), Key::from_str(&vm.to_str(name)?));
+        let name = PropName::new(std::rc::Rc::new([crate::vm::PUBLIC]), Key::from_text(&vm.to_str(name)?));
         let flags = if option.is_nothing() { 0 } else { vm.to_i32(option)? as u32 };
         let mut column = Vec::new();
         for value in &values {

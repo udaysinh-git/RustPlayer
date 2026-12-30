@@ -70,7 +70,7 @@ impl PropName {
     }
 
     pub fn public(name: &str) -> Self {
-        Self::new(Rc::new([PUBLIC]), Key::from_str(&Str::new(name)))
+        Self::new(Rc::new([PUBLIC]), Key::from_text(&Str::new(name)))
     }
 
     pub fn is_public(&self) -> bool {
@@ -698,7 +698,7 @@ impl Vm {
     }
 
     fn function_prototype(&mut self, function: Obj) -> Value {
-        let key = Key::from_str(&Str::new("prototype"));
+        let key = Key::from_text(&Str::new("prototype"));
         if let Some(value) = self.get(function).table.as_ref().and_then(|t| t.get(&key)) {
             return value.clone();
         }
@@ -706,7 +706,7 @@ impl Vm {
             return Value::Null;
         }
         let prototype = self.new_object();
-        let constructor = Key::from_str(&Str::new("constructor"));
+        let constructor = Key::from_text(&Str::new("constructor"));
         self.get_mut(prototype).table_mut().set_hidden(constructor, Value::Object(function));
         self.get_mut(function).table_mut().set_hidden(key, Value::Object(prototype));
         Value::Object(prototype)
@@ -1137,7 +1137,7 @@ impl Vm {
             };
             let fixed = match (&ns, &name) {
                 (Some(ns), Some(name)) => {
-                    let mut fixed = PropName::new(ns.clone(), Key::from_str(name));
+                    let mut fixed = PropName::new(ns.clone(), Key::from_text(name));
                     fixed.attribute = multiname.attribute;
                     fixed.any = any;
                     Some(fixed)

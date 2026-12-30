@@ -58,7 +58,7 @@ impl Parser<'_> {
                         return Err(bad(vm));
                     }
                     let value = self.value(vm)?;
-                    vm.get_mut(object).table_mut().set(Key::from_str(&key), value);
+                    vm.get_mut(object).table_mut().set(Key::from_text(&key), value);
                 }
                 Value::Object(object)
             }
