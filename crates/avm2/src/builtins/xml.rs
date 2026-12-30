@@ -248,10 +248,10 @@ impl Arena {
     }
 
     fn write(&self, id: Id, depth: usize, scope: &[Space], extra: &[Space], out: &mut String) {
-        let pretty = self.settings[3];
+        let pretty = self.settings[3] && self.indent >= 0;
         let indent = |out: &mut String, depth: usize| {
             if pretty {
-                out.extend(std::iter::repeat_n(' ', depth * self.indent.clamp(0, 100) as usize));
+                out.extend(std::iter::repeat_n(' ', depth * self.indent.min(100) as usize));
             }
         };
         let node = self.node(id);
@@ -733,7 +733,10 @@ fn wrap_list(vm: &mut Vm, items: Vec<Id>, target: Option<(Id, PropName)>) -> Val
 pub fn to_text(vm: &Vm, value: &Value) -> Option<Str> {
     let items = items(vm, value)?;
     if vm.xml.list_simple(&items) {
-        let texts = items.iter().map(|i| vm.xml.plain(*i));
+        let is_text = |i: &&Id| {
+            !matches!(vm.xml.node(**i).kind, Kind::Comment | Kind::Instruction)
+        };
+        let texts = items.iter().filter(is_text).map(|i| vm.xml.plain(*i));
         return Some(match &items[..] {
             [one] => vm.xml.plain(*one),
             _ => Str::from(texts.map(|t| t.to_string()).collect::<String>()),
@@ -763,7 +766,11 @@ fn to_name(vm: &mut Vm, value: &Value) -> Res<PropName> {
         return Ok(name);
     }
     let found = vm.to_key(value)?;
-    Ok(dress(&PropName::new(Rc::new([crate::vm::PUBLIC]), found)))
+    let mut name = dress(&PropName::new(Rc::new([crate::vm::PUBLIC]), found));
+    if name.any {
+        name.ns = Rc::new([]);
+    }
+    Ok(name)
 }
 
 /// Understands `*` and `@name` in names made while running.
@@ -783,7 +790,11 @@ fn matches(vm: &Vm, node: &Node, name: &PropName) -> bool {
     if name.attribute != (node.kind == Kind::Attribute) {
         return false;
     }
-    let any_space = name.ns.is_empty();
+    // Attributes are rarely in a namespace, so a plain name always finds them.
+    let any_space = name.ns.is_empty()
+        || (name.attribute
+            && (name.ns.len() > 1 || *name.ns == [AS3])
+            && node.name.as_ref().is_some_and(|n| n.uri.is_empty()));
     let Some(own) = &node.name else { return name.any && any_space_or_plain(vm, name) };
     if node.kind != Kind::Element && node.kind != Kind::Attribute {
         return name.any && any_space_or_plain(vm, name);
@@ -803,7 +814,8 @@ fn matches(vm: &Vm, node: &Node, name: &PropName) -> bool {
 
 /// `*` on its own also stands for every namespace. `ns::*` does not.
 fn any_space_or_plain(vm: &Vm, name: &PropName) -> bool {
-    name.ns.is_empty() || name.ns.iter().any(|ns| vm.ns_names[ns.0 as usize].1.is_empty())
+    let plain = |ns: &crate::vm::Ns| vm.ns_names[ns.0 as usize].1.is_empty();
+    name.ns.is_empty() || (name.ns.len() > 1 && name.ns.iter().any(plain))
 }
 
 fn find(vm: &Vm, id: Id, name: &PropName) -> Vec<Id> {
@@ -836,7 +848,7 @@ pub fn descendants(vm: &mut Vm, value: &Value, name: PropName) -> Option<Value> 
 
 /// Reads a property. `None` means that the name can only be a method.
 pub fn get(vm: &mut Vm, value: &Value, name: &PropName) -> Option<Value> {
-    if *name.ns == [AS3] {
+    if *name.ns == [AS3] && !name.attribute {
         return None;
     }
     let target = target(vm, value)?;
@@ -961,8 +973,8 @@ fn set_child(vm: &mut Vm, id: Id, name: &PropName, value: &Value) -> Res<()> {
         set_text(vm, first, text);
         return Ok(());
     }
-    check_loop(vm, id, value)?;
     let new = incoming(vm, value)?;
+    check_depth(vm, id, &new)?;
     let place = found.first().and_then(|f| vm.xml.node(id).children.iter().position(|c| c == f));
     found.iter().for_each(|o| vm.xml.detach(*o));
     let place = place.unwrap_or(vm.xml.node(id).children.len());
@@ -973,14 +985,18 @@ fn set_child(vm: &mut Vm, id: Id, name: &PropName, value: &Value) -> Res<()> {
 }
 
 fn check_loop(vm: &mut Vm, id: Id, value: &Value) -> Res<()> {
-    let mut height = 0;
-    for new in items(vm, value).unwrap_or_default() {
-        if vm.xml.is_inside(id, new) && vm.xml.node(new).kind == Kind::Element {
+    let new = items(vm, value).unwrap_or_default();
+    for item in &new {
+        if vm.xml.is_inside(id, *item) && vm.xml.node(*item).kind == Kind::Element {
             return Err(vm.type_error(1118, "Illegal cyclical loop between nodes."));
         }
-        height = height.max(vm.xml.height(new));
     }
-    // Many functions here call themselves for every level.
+    check_depth(vm, id, &new)
+}
+
+/// Many functions here call themselves for every level, so limit the levels.
+fn check_depth(vm: &mut Vm, id: Id, new: &[Id]) -> Res<()> {
+    let height = new.iter().map(|n| vm.xml.height(*n)).max().unwrap_or(0);
     if height + vm.xml.depth(id) > MAX_DEPTH {
         return Err(malformed(vm));
     }
@@ -1030,6 +1046,13 @@ fn set_in_list(vm: &mut Vm, object: Obj, name: &PropName, new: &Value) -> Res<()
     };
     let old = match items.get(index as usize) {
         Some(old) => *old,
+        // A list that belongs nowhere, like the result of a filter, holds the
+        // values themselves.
+        None if target.is_none() && is_xml(vm, new) => {
+            let new = self::items(vm, new).unwrap_or_default();
+            list_of(vm, object).into_iter().for_each(|l| l.items.extend(new));
+            return Ok(());
+        }
         None => {
             // One past the end: add something new after the last item.
             let made = match &target {
@@ -1062,11 +1085,14 @@ fn set_in_list(vm: &mut Vm, object: Obj, name: &PropName, new: &Value) -> Res<()
         set_text(vm, old, text);
         return Ok(());
     }
-    check_loop(vm, old, new)?;
-    let fresh = incoming(vm, new)?;
+    let fresh = match vm.xml.node(old).parent {
+        Some(_) => incoming(vm, new)?,
+        None => self::items(vm, new).unwrap_or_default(),
+    };
     if let Some(parent) = vm.xml.node(old).parent
         && let Some(at) = vm.xml.node(parent).children.iter().position(|c| *c == old)
     {
+        check_depth(vm, parent, &fresh)?;
         vm.xml.detach(old);
         for (offset, child) in fresh.iter().enumerate() {
             vm.xml.insert(parent, at + offset, *child);
@@ -1094,6 +1120,10 @@ pub fn delete(vm: &mut Vm, value: &Value, name: &PropName) -> Res<bool> {
             });
         }
         return Ok(true);
+    }
+    if list.len() != 1 && matches!(target(vm, value), Some(Target::Many(_))) {
+        let message = format!("Cannot delete property {} on XMLList.", name.text());
+        return Err(vm.type_error(1119, &message));
     }
     for item in list {
         for found in find(vm, item, &name) {
@@ -1330,6 +1360,9 @@ fn insert_all(vm: &mut Vm, id: Id, at: usize, value: &Value) -> Res<()> {
         }
     };
     for (offset, child) in new.into_iter().enumerate() {
+        let node = vm.xml.node(child);
+        let copy = node.parent == Some(id) || node.kind == Kind::Text;
+        let child = if copy { vm.xml.copy(child) } else { child };
         vm.xml.insert(id, at.saturating_add(offset), child);
     }
     Ok(())
@@ -1562,7 +1595,20 @@ fn methods(mut builder: crate::vm::Builder<'_>) -> crate::vm::Builder<'_> {
         ("appendChild", |vm, this, args| {
             let id = one_of(vm, this, "appendChild")?;
             if vm.xml.node(id).kind == Kind::Element {
-                insert_all(vm, id, usize::MAX, &arg(args, 0))?;
+                let mut value = arg(args, 0);
+                if !is_xml(vm, &value) {
+                    // Text goes into another element like the last one.
+                    let text = vm.to_str(&value)?;
+                    let mut new = vm.xml.new_text(Kind::Text, text);
+                    let last = vm.xml.node(id).children.last().map(|c| vm.xml.node(*c));
+                    if let Some(name) = last.and_then(|l| l.name.clone()) {
+                        let wrapper = vm.xml.new_element(name);
+                        vm.xml.insert(wrapper, 0, new);
+                        new = wrapper;
+                    }
+                    value = wrap(vm, new);
+                }
+                insert_all(vm, id, usize::MAX, &value)?;
             }
             Ok(this.clone())
         }),
@@ -1579,6 +1625,7 @@ fn methods(mut builder: crate::vm::Builder<'_>) -> crate::vm::Builder<'_> {
             let id = one_of(vm, this, "setChildren")?;
             if vm.xml.node(id).kind == Kind::Element {
                 let new = incoming(vm, &arg(args, 0))?;
+                check_depth(vm, id, &new)?;
                 vm.xml.clear(id);
                 for child in new {
                     vm.xml.insert(id, usize::MAX, child);
@@ -1592,8 +1639,11 @@ fn methods(mut builder: crate::vm::Builder<'_>) -> crate::vm::Builder<'_> {
                 return Ok(this.clone());
             }
             let name = to_name(vm, &arg(args, 0))?;
-            let value = arg(args, 1);
-            check_loop(vm, id, &value)?;
+            let mut value = arg(args, 1);
+            if !is_xml(vm, &value) {
+                let text = vm.to_str(&value)?;
+                value = from_text(vm, text.to_string())?;
+            }
             let found = match name.key {
                 Key::Index(index) => {
                     vm.xml.node(id).children.get(index as usize).copied().into_iter().collect()
@@ -1603,6 +1653,7 @@ fn methods(mut builder: crate::vm::Builder<'_>) -> crate::vm::Builder<'_> {
             let Some(first) = found.first() else { return Ok(this.clone()) };
             let at = vm.xml.node(id).children.iter().position(|c| c == first).unwrap_or(0);
             let new = incoming(vm, &value)?;
+            check_depth(vm, id, &new)?;
             found.iter().for_each(|f| vm.xml.detach(*f));
             for (offset, child) in new.into_iter().enumerate() {
                 vm.xml.insert(id, at + offset, child);
@@ -1622,7 +1673,7 @@ fn good_name(name: &str) -> bool {
 }
 
 fn check_name(vm: &mut Vm, name: &str) -> Res<()> {
-    if good_name(name) || name == "*" {
+    if good_name(name) {
         return Ok(());
     }
     Err(vm.type_error(1117, &format!("Invalid XML name: {name}.")))
@@ -1648,7 +1699,7 @@ fn normalize(vm: &mut Vm, id: Id) {
             continue;
         }
         let text = vm.xml.node(child).text.clone();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             vm.xml.detach(child);
         } else if let Some(last) = last {
             let joined = format!("{}{}", &*vm.xml.node(last).text, &*text);
@@ -1706,7 +1757,7 @@ pub fn register(vm: &mut Vm) {
         .static_method("defaultSettings", |vm, _, _| Ok(settings(vm, [true; 4], 2)))
         .static_method("setSettings", |vm, _, args| {
             let new = arg(args, 0);
-            if new.is_nothing() {
+            if new.object().is_none() {
                 (vm.xml.settings, vm.xml.indent) = ([true; 4], 2);
                 return Ok(Value::Undefined);
             }
