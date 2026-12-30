@@ -181,11 +181,13 @@ pub struct Listener {
     pub priority: i32,
 }
 
+pub type Visit = fn(&dyn Any, u32, &mut dyn FnMut(&Value));
+
 /// What the player must provide for its own objects to be garbage collected.
 #[derive(Clone, Copy)]
 pub struct HostHooks {
     /// Reports every value that the numbered host object keeps alive.
-    pub visit: fn(&dyn Any, u32, &mut dyn FnMut(&Value)),
+    pub visit: Visit,
     pub free: fn(&mut dyn Any, u32),
 }
 
