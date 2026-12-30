@@ -1,5 +1,7 @@
-//! Plays SWF timelines. ActionScript does not run yet.
+//! Plays SWF timelines. Scripts can run on their own, but cannot control what is
+//! on screen yet.
 
+pub mod script;
 mod shapes;
 
 use std::collections::{BTreeMap, HashMap};

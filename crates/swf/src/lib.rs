@@ -85,6 +85,13 @@ pub enum Character {
 }
 
 #[derive(Debug, Clone)]
+pub struct Script {
+    /// Runs only once something it defines is used.
+    pub lazy: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Movie {
     pub version: u8,
     pub stage: Rect,
@@ -92,6 +99,10 @@ pub struct Movie {
     pub background: Color,
     pub characters: HashMap<u16, Character>,
     pub timeline: Timeline,
+    /// ActionScript 3 code, in file order.
+    pub scripts: Vec<Script>,
+    /// Character id and class name. Id 0 is the main movie.
+    pub symbols: Vec<(u16, String)>,
     /// Tag codes we do not handle yet, with how often each appears.
     pub unsupported: BTreeMap<u16, usize>,
     /// Tags that were skipped because their contents were broken.
@@ -115,6 +126,8 @@ pub fn parse(file: &[u8]) -> Result<Movie> {
         background: [255; 4],
         characters: HashMap::new(),
         timeline: Vec::new(),
+        scripts: Vec::new(),
+        symbols: Vec::new(),
         unsupported: BTreeMap::new(),
         damaged: 0,
     };
@@ -237,8 +250,20 @@ fn read_tag_body(
         }
         28 => commands.push(Command::Remove(r.u16()?)),
         9 => movie.background = r.rgb()?,
+        72 => movie.scripts.push(Script { lazy: false, data: body.to_vec() }),
+        82 => {
+            let lazy = r.u32()? & 1 != 0;
+            r.string()?;
+            movie.scripts.push(Script { lazy, data: r.rest().to_vec() });
+        }
+        76 => {
+            for _ in 0..r.u16()? {
+                let id = r.u16()?;
+                movie.symbols.push((id, r.string()?));
+            }
+        }
         // Metadata, labels, debug info and names that do not affect drawing.
-        24 | 41 | 43 | 56 | 58 | 63 | 64 | 65 | 69 | 76 | 77 | 86 => {}
+        24 | 41 | 43 | 56 | 58 | 63 | 64 | 65 | 69 | 77 | 86 => {}
         _ => *movie.unsupported.entry(code).or_default() += 1,
     }
     Ok(())
@@ -250,7 +275,7 @@ fn read_place(r: &mut Reader, version3: bool) -> Result<Place> {
     let extra = if version3 { r.u8()? } else { 0 };
     let depth = r.u16()?;
     if extra & 0x08 != 0 || (extra & 0x10 != 0 && has(1)) {
-        r.skip_string()?;
+        r.string()?;
     }
     let character = if has(1) { Some(r.u16()?) } else { None };
     let matrix = if has(2) { Some(r.matrix()?) } else { None };
@@ -259,7 +284,7 @@ fn read_place(r: &mut Reader, version3: bool) -> Result<Place> {
         r.u16()?;
     }
     if has(5) {
-        r.skip_string()?;
+        r.string()?;
     }
     let clip_depth = if has(6) { Some(r.u16()?) } else { None };
     Ok(Place { depth, is_move: has(0), character, matrix, color, clip_depth })

@@ -53,9 +53,23 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
-    pub fn skip_string(&mut self) -> Result<()> {
-        while self.u8()? != 0 {}
-        Ok(())
+    /// Text that ends with a zero byte.
+    pub fn string(&mut self) -> Result<String> {
+        let mut bytes = Vec::new();
+        loop {
+            match self.u8()? {
+                0 => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                byte => bytes.push(byte),
+            }
+        }
+    }
+
+    /// Everything not read yet.
+    pub fn rest(&mut self) -> &'a [u8] {
+        self.align();
+        let rest = self.data.get(self.pos..).unwrap_or_default();
+        self.pos = self.data.len();
+        rest
     }
 
     /// Unsigned bit field of up to 32 bits.

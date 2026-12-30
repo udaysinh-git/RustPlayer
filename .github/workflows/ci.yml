@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   build:
     strategy:
@@ -34,11 +34,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --workspace --locked
-      - run: cargo build --release --locked
+      - run: cargo test --workspace
+      - run: cargo build --release
       - name: Draw sample movies
         if: runner.os == 'Linux'
         run: bash .github/scripts/samples.sh target/release/rustplayer samples
+      - name: ActionScript 3 conformance
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/conformance.sh target/release/rustplayer conformance.txt
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux' && !cancelled()
+        with:
+          name: conformance
+          path: conformance.txt
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:

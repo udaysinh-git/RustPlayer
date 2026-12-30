@@ -17,6 +17,7 @@ const USAGE: &str = "Usage:
   rustplayer <game>                        play a game
   rustplayer info <game.swf>               show what a Flash file contains
   rustplayer shot <game> <out.png> [n]     save frame n as an image (default 1)
+  rustplayer trace <game.swf>              run the ActionScript 3 code and show its output
 
 Plays .swf (drawing and animation only, no scripts yet) and .ch8 files.";
 
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["info", path] => info(path),
+        ["trace", path] => trace(path),
         ["shot", path, out] => shot(path, out, 1),
         ["shot", path, out, frames] => match frames.parse() {
             Ok(frames) if frames > 0 => shot(path, out, frames),
@@ -132,6 +134,21 @@ fn shot(path: &str, out: &str, frames: u32) -> Result<()> {
         machine.framebuffer().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
     encoder.write_header()?.write_image_data(&rgb)?;
     Ok(())
+}
+
+fn trace(path: &str) -> Result<()> {
+    let movie = rp_swf::parse(&read(path)?)?;
+    // Deeply nested script calls need far more stack than the main thread has.
+    let run = move || rp_flash::script::run(&movie);
+    let thread = std::thread::Builder::new().stack_size(512 * 1024 * 1024).spawn(run)?;
+    let (output, error) = thread.join().map_err(|_| "the script engine crashed")?;
+    for line in output {
+        println!("{line}");
+    }
+    match error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
 }
 
 fn info(path: &str) -> Result<()> {

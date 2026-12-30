@@ -10,5 +10,6 @@ workspace = true
 
 [dependencies]
 rp-core.workspace = true
+rp-avm2.workspace = true
 rp-swf.workspace = true
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
