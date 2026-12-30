@@ -470,6 +470,20 @@ fn path(vm: &mut Vm, target: &Value) -> Vec<Value> {
 /// Sends an event. Returns false if a listener called preventDefault.
 pub fn dispatch(vm: &mut Vm, target: &Value, event: &Value) -> Res<bool> {
     let mut event = event.clone();
+    let kind = get(vm, &event, "type")?;
+    let kind = vm.to_str(&kind)?;
+    let bubbles = get(vm, &event, "bubbles")?.to_bool();
+    let path = path(vm, target);
+    // An event that nobody listens for stays as it was.
+    let heard = path.iter().enumerate().any(|(index, object)| {
+        let listeners = object.object().map(|o| vm.get(o).listeners.iter());
+        listeners.into_iter().flatten().any(|l| {
+            *l.kind == *kind && if index == 0 { !l.capture } else { l.capture || bubbles }
+        })
+    });
+    if !heard {
+        return Ok(!get(vm, &event, PREVENTED)?.to_bool());
+    }
     if !get(vm, &event, "target")?.is_nothing() {
         event = vm.call_property(&event, &PropName::public("clone"), &[])?;
     }
@@ -478,9 +492,6 @@ pub fn dispatch(vm: &mut Vm, target: &Value, event: &Value) -> Res<bool> {
         .and_then(|o| vm.get(o).table.as_ref()?.get(&rp_avm2::builtins::key("\0target")).cloned())
         .unwrap_or_else(|| target.clone());
     set(vm, &event, "target", shown)?;
-    let kind = get(vm, &event, "type")?;
-    let kind = vm.to_str(&kind)?;
-    let path = path(vm, target);
     for object in path.iter().skip(1).rev() {
         if !deliver(vm, object, &event, &kind, 1)? {
             break;
@@ -489,7 +500,7 @@ pub fn dispatch(vm: &mut Vm, target: &Value, event: &Value) -> Res<bool> {
     let going = get(vm, &event, STOPPED)?;
     if vm.to_i32(&going)? == 0
         && deliver(vm, target, &event, &kind, 2)?
-        && get(vm, &event, "bubbles")?.to_bool()
+        && bubbles
     {
         for object in path.iter().skip(1) {
             if !deliver(vm, object, &event, &kind, 3)? {
@@ -497,7 +508,6 @@ pub fn dispatch(vm: &mut Vm, target: &Value, event: &Value) -> Res<bool> {
             }
         }
     }
-    set(vm, &event, "currentTarget", Value::Null)?;
     Ok(!get(vm, &event, PREVENTED)?.to_bool())
 }
 

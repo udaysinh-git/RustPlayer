@@ -12,3 +12,5 @@ workspace = true
 rp-core.workspace = true
 flate2 = "1.2"
 lzma-rs = "0.3"
+png = "0.18"
+zune-jpeg = "0.5"

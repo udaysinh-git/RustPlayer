@@ -1,4 +1,7 @@
+mod audio;
 mod keys;
+mod playback;
+mod saves;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -9,7 +12,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
-use rp_core::{Input, Machine};
+use playback::Playback;
+use rp_core::{Input, KeyEffect, Machine};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -18,8 +22,11 @@ const MAX_FILE: u64 = 256 * 1024 * 1024;
 const USAGE: &str = "Usage:
   rustplayer <game>                        play a game
   rustplayer info <game.swf>               show what a Flash file contains
-  rustplayer shot <game> <out.png> [n]     save frame n as an image (default 1)
-  rustplayer trace <game.swf> [n]          run n frames and show what scripts print (default 1)
+  rustplayer shot <game> <out.png> [n] [input]
+                                           save frame n as an image (default 1)
+  rustplayer trace <game.swf> [n] [input]  run n frames and show what scripts print (default 1)
+
+The input file has mouse and keyboard steps to play back, such as: down 10 20
 
 Plays .swf and .ch8 files.";
 
@@ -61,14 +68,14 @@ fn run() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["info", path] => info(path),
-        ["trace", path] => trace(path, 1),
-        ["trace", path, frames] => match frames.parse() {
-            Ok(frames) => trace(path, frames),
+        ["trace", path] => trace(path, 1, None),
+        ["trace", path, frames, ref rest @ ..] if rest.len() < 2 => match frames.parse() {
+            Ok(frames) => trace(path, frames, rest.first().copied()),
             _ => Err("the number of frames must be 0 or more".into()),
         },
-        ["shot", path, out] => shot(path, out, 1),
-        ["shot", path, out, frames] => match frames.parse() {
-            Ok(frames) if frames > 0 => shot(path, out, frames),
+        ["shot", path, out] => shot(path, out, 1, None),
+        ["shot", path, out, frames, ref rest @ ..] if rest.len() < 2 => match frames.parse() {
+            Ok(frames) if frames > 0 => shot(path, out, frames, rest.first().copied()),
             _ => Err("the frame number must be 1 or more".into()),
         },
         [path] if !path.starts_with('-') => play(path),
@@ -94,20 +101,22 @@ fn read(path: &str) -> Result<Vec<u8>> {
     Ok(std::fs::read(path)?)
 }
 
-fn load(path: &str) -> Result<Box<dyn Machine>> {
-    let data = read(path)?;
-    if rp_swf::is_swf(&data) {
-        return Ok(Box::new(rp_flash::Flash::new(rp_swf::parse(&data)?)?));
+fn load(data: &[u8], path: &str, saves: BTreeMap<String, Vec<u8>>) -> Result<Box<dyn Machine>> {
+    if rp_swf::is_swf(data) {
+        let movie = rp_swf::parse(data)?;
+        return Ok(Box::new(rp_flash::Flash::with_saves(movie, saves)?));
     }
     let extension = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     match extension.to_ascii_lowercase().as_str() {
-        "ch8" => Ok(Box::new(rp_chip8::Chip8::new(&data)?)),
+        "ch8" => Ok(Box::new(rp_chip8::Chip8::new(data)?)),
         _ => Err("this type of game is not supported".into()),
     }
 }
 
 fn play(path: &str) -> Result<()> {
-    let mut machine = load(path)?;
+    let data = read(path)?;
+    let folder = saves::Folder::new(path, &data);
+    let mut machine = load(&data, path, folder.read())?;
     let (width, height) = machine.size();
     let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
     let options = WindowOptions {
@@ -118,6 +127,13 @@ fn play(path: &str) -> Result<()> {
     };
     let mut window = Window::new(&format!("{name} - RustPlayer"), width, height, options)?;
     window.set_target_fps(0);
+    let speaker = match audio::Speaker::new() {
+        Ok(speaker) => Some(speaker),
+        Err(error) => {
+            eprintln!("Playing without sound: {error}");
+            None
+        }
+    };
     let mut next = Instant::now();
     let mut input = Input::default();
     while window.is_open() && !window.is_key_down(Key::Escape) {
@@ -126,9 +142,14 @@ fn play(path: &str) -> Result<()> {
         if now >= next {
             machine.run_frame(&input)?;
             input = Input { mouse: input.mouse, mouse_down: input.mouse_down, ..Input::default() };
+            let sound = machine.audio();
+            if let Some(speaker) = &speaker {
+                speaker.push(&sound);
+            }
             for line in machine.messages() {
                 println!("{line}");
             }
+            folder.write(machine.saves(false));
             window.update_with_buffer(machine.framebuffer(), width, height)?;
             // Keep a steady pace, but do not rush to catch up after a stall.
             next = (next + Duration::from_secs_f64(1.0 / machine.frame_rate())).max(now);
@@ -138,6 +159,7 @@ fn play(path: &str) -> Result<()> {
             window.update();
         }
     }
+    folder.write(machine.saves(true));
     Ok(())
 }
 
@@ -161,16 +183,36 @@ fn read_input(window: &Window, input: &mut Input) {
     for (keys, down) in events {
         for key in keys {
             if let Some((code, character)) = keys::flash_code(key, shift) {
-                input.keys.push(rp_core::Key { code, character: character as u32, down });
+                input.keys.push(rp_core::Key {
+                    code,
+                    character: character as u32,
+                    down,
+                    effect: KeyEffect::Both,
+                });
             }
         }
     }
 }
 
-fn shot(path: &str, out: &str, frames: u32) -> Result<()> {
-    let mut machine = load(path)?;
-    for _ in 0..frames {
-        machine.run_frame(&Input::default())?;
+fn read_steps(input: Option<&str>) -> Result<Playback> {
+    let text = input.map(std::fs::read_to_string).transpose()?.unwrap_or_default();
+    Ok(Playback::new(&text)?)
+}
+
+fn shot(path: &str, out: &str, frames: u32, input: Option<&str>) -> Result<()> {
+    let mut machine = load(&read(path)?, path, BTreeMap::new())?;
+    let mut playback = read_steps(input)?;
+    for frame in 1..=frames {
+        machine.run_frame(&playback.held)?;
+        // The last frame is the one to look at.
+        if frame < frames {
+            for step in playback.steps() {
+                machine.handle_input(&step)?;
+            }
+        }
+        for line in machine.messages() {
+            println!("Frame {frame}: {line}");
+        }
     }
     let (width, height) = machine.size();
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(out)?), width as u32, height as u32);
@@ -182,7 +224,8 @@ fn shot(path: &str, out: &str, frames: u32) -> Result<()> {
     Ok(())
 }
 
-fn trace(path: &str, frames: u32) -> Result<()> {
+fn trace(path: &str, frames: u32, input: Option<&str>) -> Result<()> {
+    let mut playback = read_steps(input)?;
     let mut flash = rp_flash::Flash::new(rp_swf::parse(&read(path)?)?)?;
     for frame in 0..=frames {
         for line in flash.take_output() {
@@ -192,7 +235,10 @@ fn trace(path: &str, frames: u32) -> Result<()> {
             eprintln!("Frame {frame}: {error}");
         }
         if frame < frames {
-            flash.run_scripts(&Input::default())?;
+            flash.run_scripts(&playback.held)?;
+            for step in playback.steps() {
+                flash.send_input(&step)?;
+            }
         }
     }
     Ok(())

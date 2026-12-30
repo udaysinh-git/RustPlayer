@@ -1,12 +1,15 @@
 //! flash.display.Graphics: drawing from scripts.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rp_avm2::builtins::{arg, array, int_arg, number_arg, text_arg};
 use rp_avm2::{Kind, Res, Value, Vm};
-use rp_swf::{Fill, Gradient, Matrix, Spread};
+use rp_swf::{Gradient, Matrix, Spread};
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Stroke};
 
 use crate::geom::read_matrix;
-use crate::shapes::{Drawing, Part};
+use crate::shapes::{Drawing, Paint, Part};
 use crate::stage::{Id, host};
 
 #[derive(Clone, Copy)]
@@ -20,19 +23,24 @@ enum Step {
 #[derive(Default, Clone)]
 pub struct Canvas {
     done: Vec<Part>,
-    fill: Option<Fill>,
+    fill: Option<Paint>,
     outline: Vec<Step>,
-    line: Option<(Stroke, Fill)>,
+    line: Option<(Stroke, Paint)>,
     /// Lines that belong on top of the fill in progress.
-    lines: Vec<(Stroke, Fill, Vec<Step>)>,
+    lines: Vec<(Stroke, Paint, Vec<Step>)>,
     pen: (f32, f32),
+    /// All of the above ready to draw, until something changes.
+    ready: RefCell<Option<Rc<Drawing>>>,
 }
 
 impl Canvas {
-    pub fn drawing(&self) -> Drawing {
-        let mut parts = self.done.clone();
-        self.pending(&mut parts);
-        Drawing::from_parts(parts)
+    pub fn drawing(&self) -> Rc<Drawing> {
+        let make = || {
+            let mut parts = self.done.clone();
+            self.pending(&mut parts);
+            Rc::new(Drawing::from_parts(parts))
+        };
+        self.ready.borrow_mut().get_or_insert_with(make).clone()
     }
 
     fn pending(&self, parts: &mut Vec<Part>) {
@@ -66,13 +74,13 @@ impl Canvas {
         }
     }
 
-    fn begin_fill(&mut self, fill: Option<Fill>) {
+    fn begin_fill(&mut self, fill: Option<Paint>) {
         self.commit();
         self.fill = fill;
         self.outline.push(Step::Move(self.pen.0, self.pen.1));
     }
 
-    fn set_line(&mut self, line: Option<(Stroke, Fill)>) {
+    fn set_line(&mut self, line: Option<(Stroke, Paint)>) {
         self.line = line;
         if self.fill.is_none() { self.commit() } else { self.new_line() }
     }
@@ -161,7 +169,9 @@ fn owner(vm: &Vm, this: &Value) -> Option<Id> {
 
 fn edit(vm: &mut Vm, this: &Value, change: impl FnOnce(&mut Canvas)) -> Res<Value> {
     if let Some(id) = owner(vm, this) {
-        change(host(vm).node_mut(id).graphics.get_or_insert_default());
+        let canvas = host(vm).node_mut(id).graphics.get_or_insert_default();
+        canvas.ready.take();
+        change(canvas);
     }
     Ok(Value::Undefined)
 }
@@ -188,7 +198,7 @@ fn color_args(vm: &mut Vm, args: &[Value], at: usize) -> Res<[u8; 4]> {
 }
 
 /// Arguments of beginGradientFill and lineGradientStyle.
-fn gradient(vm: &mut Vm, args: &[Value]) -> Res<Fill> {
+fn gradient(vm: &mut Vm, args: &[Value]) -> Res<Paint> {
     let kind = text_arg(vm, args, 0)?;
     let mut lists = [Vec::new(), Vec::new(), Vec::new()];
     for (index, list) in lists.iter_mut().enumerate() {
@@ -217,9 +227,9 @@ fn gradient(vm: &mut Vm, args: &[Value]) -> Res<Fill> {
         .map(|((c, a), r)| ((*r / 255.0).clamp(0.0, 1.0) as f32, color(*c as u32, *a)))
         .collect();
     if stops.is_empty() {
-        return Ok(Fill::Solid([0; 4]));
+        return Ok(Paint::Solid([0; 4]));
     }
-    Ok(Fill::Gradient(Gradient {
+    Ok(Paint::Gradient(Gradient {
         matrix,
         radial: &*kind == "radial",
         focal_point: number_arg(vm, args, 7, 0.0)? as f32,
@@ -231,6 +241,94 @@ fn gradient(vm: &mut Vm, args: &[Value]) -> Res<Fill> {
         linear_rgb: method == "linearRGB",
         stops,
     }))
+}
+
+fn bitmap_fill(vm: &mut Vm, args: &[Value]) -> Res<Option<Paint>> {
+    let Some(picture) = crate::bitmap::picture_of(vm, &arg(args, 0)) else {
+        return Err(vm.type_error(2007, "Parameter bitmap must be non-null."));
+    };
+    let place = match arg(args, 1) {
+        Value::Object(o) => read_matrix(vm, &Value::Object(o)),
+        _ => Matrix::default(),
+    };
+    // Everything here is in twips, bitmaps are in pixels.
+    let scale = Matrix { a: 20.0, d: 20.0, ..Matrix::default() };
+    Ok(Some(Paint::Bitmap {
+        picture,
+        matrix: crate::geom::concat(place, scale),
+        repeat: args.get(2).is_none_or(Value::to_bool),
+        smooth: arg(args, 3).to_bool(),
+    }))
+}
+
+fn draw_triangles(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
+    let numbers = |vm: &mut Vm, value: &Value| -> Res<Vec<f64>> {
+        let items = array::items(vm, value).unwrap_or_default();
+        items.iter().map(|v| vm.to_number(v)).collect()
+    };
+    let points = numbers(vm, &arg(args, 0))?;
+    let indices = numbers(vm, &arg(args, 1))?;
+    let uv = numbers(vm, &arg(args, 2))?;
+    let points: Vec<(f32, f32)> = points
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[x, y]| ((x * 20.0) as f32, (y * 20.0) as f32))
+        .collect();
+    let indices: Vec<usize> = if indices.is_empty() {
+        (0..points.len()).collect()
+    } else {
+        indices.iter().map(|i| *i as usize).collect()
+    };
+    let step = if points.is_empty() { 2 } else { (uv.len() / points.len()).max(2) };
+    edit(vm, this, |c| {
+        let fill = c.fill.clone();
+        for corner in indices.as_chunks::<3>().0 {
+            let [Some(a), Some(b), Some(d)] = corner.map(|i| points.get(i).copied()) else { continue };
+            // Textured triangles each stretch the bitmap in their own way.
+            if let Some(Paint::Bitmap { picture, repeat, smooth, .. }) = &fill
+                && let [Some(ta), Some(tb), Some(td)] =
+                    corner.map(|i| Some((*uv.get(i * step)?, *uv.get(i * step + 1)?)))
+            {
+                let (w, h) = {
+                    let surface = picture.borrow();
+                    (surface.pixels.width() as f64, surface.pixels.height() as f64)
+                };
+                let (ux, uy) = ((tb.0 - ta.0) * w, (tb.1 - ta.1) * h);
+                let (vx, vy) = ((td.0 - ta.0) * w, (td.1 - ta.1) * h);
+                let det = ux * vy - vx * uy;
+                if det.abs() > 1e-9 {
+                    let (bx, by) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+                    let (dx, dy) = ((d.0 - a.0) as f64, (d.1 - a.1) as f64);
+                    let ma = (bx * vy - dx * uy) / det;
+                    let mc = (dx * ux - bx * vx) / det;
+                    let mb = (by * vy - dy * uy) / det;
+                    let md = (dy * ux - by * vx) / det;
+                    let matrix = Matrix {
+                        a: ma as f32,
+                        b: mb as f32,
+                        c: mc as f32,
+                        d: md as f32,
+                        tx: (a.0 as f64 - ma * ta.0 * w - mc * ta.1 * h) as f32,
+                        ty: (a.1 as f64 - mb * ta.0 * w - md * ta.1 * h) as f32,
+                    };
+                    c.begin_fill(Some(Paint::Bitmap {
+                        picture: picture.clone(),
+                        matrix,
+                        repeat: *repeat,
+                        smooth: *smooth,
+                    }));
+                }
+            } else if fill.is_some() {
+                // Overlapping triangles must not cancel each other out.
+                c.begin_fill(fill.clone());
+            }
+            c.step(Step::Move(a.0, a.1));
+            for (x, y) in [b, d, a] {
+                c.step(Step::Line(x, y));
+            }
+        }
+    })
 }
 
 fn line_style(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
@@ -260,7 +358,7 @@ fn line_style(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
         },
         dash: None,
     };
-    edit(vm, this, |c| c.set_line(Some((stroke, Fill::Solid(color)))))
+    edit(vm, this, |c| c.set_line(Some((stroke, Paint::Solid(color)))))
 }
 
 fn draw_path(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
@@ -301,15 +399,25 @@ pub fn register(vm: &mut Vm) {
         .method("clear", |vm, this, _| edit(vm, this, |c| *c = Canvas::default()))
         .method("beginFill", |vm, this, args| {
             let color = color_args(vm, args, 0)?;
-            edit(vm, this, |c| c.begin_fill(Some(Fill::Solid(color))))
+            edit(vm, this, |c| c.begin_fill(Some(Paint::Solid(color))))
         })
         .method("beginGradientFill", |vm, this, args| {
             let fill = gradient(vm, args)?;
             edit(vm, this, |c| c.begin_fill(Some(fill)))
         })
-        .method("beginBitmapFill", |vm, this, _| {
-            edit(vm, this, |c| c.begin_fill(Some(Fill::Bitmap)))
+        .method("beginBitmapFill", |vm, this, args| {
+            let fill = bitmap_fill(vm, args)?;
+            edit(vm, this, |c| c.begin_fill(fill))
         })
+        .method("lineBitmapStyle", |vm, this, args| {
+            let fill = bitmap_fill(vm, args)?;
+            edit(vm, this, |c| {
+                if let (Some((stroke, _)), Some(fill)) = (c.line.clone(), fill) {
+                    c.set_line(Some((stroke, fill)));
+                }
+            })
+        })
+        .method("drawTriangles", draw_triangles)
         .method("endFill", |vm, this, _| edit(vm, this, Canvas::commit))
         .method("lineStyle", line_style)
         .method("lineGradientStyle", |vm, this, args| {

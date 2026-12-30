@@ -13,5 +13,6 @@ rp-core.workspace = true
 rp-swf.workspace = true
 rp-flash.workspace = true
 rp-chip8.workspace = true
+cpal = "0.18"
 minifb = "0.29"
 png = "0.18"

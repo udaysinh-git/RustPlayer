@@ -1,12 +1,15 @@
 //! Classes and functions of the core language.
 
+pub mod amf;
 pub mod array;
-mod bytes;
+pub mod bytes;
 mod date;
+mod describe;
 mod json;
 mod number;
 mod regexp;
 mod string;
+pub mod xml;
 
 use std::rc::Rc;
 
@@ -87,6 +90,8 @@ pub fn register(vm: &mut Vm) {
         .define("", "Function", "Object")
         .dynamic()
         .getter("length", function_length)
+        .method_in(AS3, "call", function_call)
+        .method_in(AS3, "apply", function_apply)
         .build();
     let class_table = vm.class(vm.core.class).instance.clone();
     let class_prototype = vm.class(vm.core.class).prototype;
@@ -132,8 +137,8 @@ pub fn register(vm: &mut Vm) {
         .define("", "Boolean", "Object")
         .construct(to_boolean)
         .call(to_boolean)
-        .proto("toString", primitive_to_string)
-        .proto("valueOf", value_of)
+        .method("toString", primitive_to_string)
+        .method("valueOf", value_of)
         .build();
     vm.core.namespace = vm
         .define("", "Namespace", "Object")
@@ -161,6 +166,7 @@ pub fn register(vm: &mut Vm) {
     date::register(vm);
     json::register(vm);
     bytes::register(vm);
+    xml::register(vm);
     register_errors(vm);
     vm.define("flash.utils", "Dictionary", "Object")
         .dynamic()
@@ -179,6 +185,10 @@ pub type Function = (&'static str, &'static str, crate::vm::NativeFn);
 
 /// Global functions, to be published together with those of the player.
 pub const FUNCTIONS: &[Function] = &[
+    ("flash.utils", "describeType", describe::describe_type),
+    ("flash.net", "registerClassAlias", amf::register_alias),
+    ("flash.net", "getClassByAlias", amf::class_by_alias),
+    ("", "isXMLName", xml::is_xml_name),
     ("", "trace", trace),
     ("", "parseInt", number::parse_int),
     ("", "parseFloat", number::parse_float),
@@ -197,11 +207,17 @@ pub const FUNCTIONS: &[Function] = &[
     ("avmplus", "getQualifiedClassName", qualified_class_name),
 ];
 
-pub fn constants() -> [(&'static str, Value); 3] {
+pub fn constants(vm: &mut Vm) -> [(&'static str, &'static str, Value); 5] {
+    let mut namespace = |uri: &str| {
+        let native = Native::Namespace(None, Str::new(uri));
+        Value::Object(vm.alloc_with(vm.core.namespace, native))
+    };
     [
-        ("NaN", Value::Number(f64::NAN)),
-        ("Infinity", Value::Number(f64::INFINITY)),
-        ("undefined", Value::Undefined),
+        ("", "NaN", Value::Number(f64::NAN)),
+        ("", "Infinity", Value::Number(f64::INFINITY)),
+        ("", "undefined", Value::Undefined),
+        ("", "AS3", namespace(crate::vm::AS3_URI)),
+        ("flash.utils", "flash_proxy", namespace(crate::vm::PROXY_URI)),
     ]
 }
 
@@ -236,7 +252,9 @@ fn qualified_superclass_name(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Valu
 
 fn definition_by_name(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Value> {
     let name = text_arg(vm, args, 0)?;
-    for domain in (0..vm.domain_count()).rev() {
+    // The caller's own domain first, then any other file that knows the name.
+    let own = vm.current_domain;
+    for domain in std::iter::once(own).chain((0..vm.domain_count()).rev()) {
         if let Some(value) = vm.find_class(domain, &name)? {
             return Ok(value);
         }

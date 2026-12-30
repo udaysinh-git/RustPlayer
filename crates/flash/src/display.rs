@@ -4,7 +4,7 @@ use rp_avm2::builtins::{arg, int_arg, nothing, number_arg, object_to_string, tex
 use rp_avm2::{Kind as Type, Native, NativeFn, Res, Str, Value, Vm};
 
 use crate::geom::{self, concat, invert, make, read_color, read_matrix, write_color, write_matrix};
-use crate::stage::{self, Id, Node, Pose, host, node_of};
+use crate::stage::{self, Id, Node, Pose, host, node_of, set_playing};
 
 /// Pixels to whole twips.
 fn to_twips(n: f64) -> f32 {
@@ -65,6 +65,16 @@ fn set_size(vm: &mut Vm, this: &Value, args: &[Value], wide: bool) -> Res<Value>
     }
     let id = this_id(vm, this)?;
     let player = host(vm);
+    if player.node(id).text.is_some() {
+        // Text fields change their box and leave the letters alone.
+        let old = pose(player.node_mut(id));
+        let scale = if wide { old.scale_x } else { old.scale_y }.abs();
+        if let Some(text) = &mut player.node_mut(id).text {
+            text.area[if wide { 2 } else { 3 }] = (value / scale.max(1e-6)).min(1e6) as f32;
+            text.changed();
+        }
+        return Ok(Value::Undefined);
+    }
     let Some(b) = player.bounds(id, Default::default()) else { return Ok(Value::Undefined) };
     let (width, height) = ((b[2] - b[0]) as f64 / 20.0, (b[3] - b[1]) as f64 / 20.0);
     let aspect = height / width;
@@ -93,7 +103,7 @@ fn set_size(vm: &mut Vm, this: &Value, args: &[Value], wide: bool) -> Res<Value>
 
 fn size(vm: &mut Vm, this: &Value, wide: bool) -> Res<Value> {
     let id = this_id(vm, this)?;
-    let matrix = host(vm).node(id).matrix;
+    let matrix = host(vm).node(id).local();
     let bounds = host(vm).bounds(id, matrix);
     let size = bounds.map_or(0.0, |b| if wide { b[2] - b[0] } else { b[3] - b[1] });
     Ok((size.round() as f64 / 20.0).into())
@@ -186,20 +196,20 @@ fn set_mask(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
 fn get_root(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
     let player = host(vm);
-    let chain: Vec<Id> = player.ancestors(id).collect();
-    let root = player.root;
-    let found = if chain.last() == Some(&player.stage) {
-        // Objects put directly on the stage have the stage as their root.
-        Some(chain.iter().copied().find(|c| Some(*c) == root).unwrap_or(player.stage))
-    } else {
-        None
-    };
+    let is_root = |c: &Id| Some(*c) == player.root || player.node(*c).info.is_some();
+    // Objects put directly on the stage have the stage as their root.
+    let found = player.ancestors(id).find(is_root);
+    let found = found.or(player.on_stage(id).then_some(player.stage));
     Ok(object_of(vm, found))
 }
 
-fn loader_info(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
+fn loader_info(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
-    if host(vm).root != Some(id) && get_root(vm, this, args)?.is_nothing() {
+    let player = host(vm);
+    if let Some(info) = player.ancestors(id).find_map(|c| player.node(c).info) {
+        return Ok(Value::Object(info));
+    }
+    if !player.on_stage(id) && !player.ancestors(id).any(|c| Some(c) == player.root) {
         return Ok(Value::Null);
     }
     Ok(host(vm).kept.get("loaderInfo").cloned().unwrap_or(Value::Null))
@@ -241,12 +251,12 @@ macro_rules! pose {
 
 type Accessor = (NativeFn, NativeFn);
 
-fn display_init(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
+pub fn display_init(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let mut class = vm.class_of(this);
     // Only classes meant for it can be created or extended by scripts.
     while let Some(id) = class {
         let info = vm.class(id);
-        if &*info.package == "flash.display" {
+        if info.package.starts_with("flash.") {
             let abstracts =
                 ["DisplayObject", "InteractiveObject", "DisplayObjectContainer", "Graphics"];
             if abstracts.contains(&&*info.name) {
@@ -262,21 +272,159 @@ fn display_init(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     Ok(Value::Undefined)
 }
 
+fn get_filters(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let mut list = Vec::new();
+    for filter in host(vm).node(id).filters.clone() {
+        list.extend(crate::filters::write(vm, &filter)?);
+    }
+    Ok(vm.new_array(list))
+}
+
+fn set_filters(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let mut filters = Vec::new();
+    for item in rp_avm2::builtins::array::items(vm, &arg(args, 0)).unwrap_or_default() {
+        filters.extend(crate::filters::read(vm, &item)?);
+    }
+    host(vm).node_mut(id).filters = filters;
+    Ok(Value::Undefined)
+}
+
+fn get_scroll(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let Some(rect) = host(vm).node(id).scroll else { return Ok(Value::Null) };
+    Ok(make(vm, "Rectangle", &rect.map(|n| n as f64 / 20.0)))
+}
+
+fn set_scroll(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let rect = match arg(args, 0) {
+        Value::Object(o) => Some(geom::fields(vm, &Value::Object(o)).map(to_twips)),
+        _ => None,
+    };
+    host(vm).node_mut(id).scroll = rect;
+    Ok(Value::Undefined)
+}
+
+/// Getter and setter for one look of a button.
+macro_rules! look {
+    ($index:literal) => {
+        (
+            |vm, this, _| {
+                let id = this_id(vm, this)?;
+                let look = host(vm).node(id).button.as_ref().and_then(|b| b.looks[$index]);
+                if let Some(look) = look {
+                    stage::construct_tree(vm, look)?;
+                }
+                Ok(object_of(vm, look))
+            },
+            |vm, this, args| set_look(vm, this, args, $index),
+        )
+    };
+}
+
+fn set_look(vm: &mut Vm, this: &Value, args: &[Value], index: usize) -> Res<Value> {
+    let id = this_id(vm, this)?;
+    let look = node_of(vm, &arg(args, 0));
+    if let Some(look) = look {
+        check_add(vm, id, look)?;
+        if host(vm).node(look).parent.is_some() {
+            stage::remove_child(vm, look)?;
+        }
+        host(vm).node_mut(look).parent = Some(id);
+    }
+    let player = host(vm);
+    let Some(button) = &mut player.node_mut(id).button else { return Ok(Value::Undefined) };
+    let old = std::mem::replace(&mut button.looks[index], look);
+    let (now, still_used) = (button.now, button.looks.contains(&old));
+    if let Some(old) = old
+        && !still_used
+        && player.has(old)
+    {
+        player.node_mut(old).parent = None;
+    }
+    stage::show_look(player, id, now);
+    Ok(Value::Undefined)
+}
+
+fn register_button(vm: &mut Vm) {
+    let looks: [Accessor; 4] = [look!(0), look!(1), look!(2), look!(3)];
+    vm.define("flash.display", "SimpleButton", "InteractiveObject")
+        .init(|vm, this, args| {
+            display_init(vm, this, &[])?;
+            for (index, look) in args.iter().enumerate().take(4) {
+                if !look.is_nothing() {
+                    set_look(vm, this, std::slice::from_ref(look), index)?;
+                }
+            }
+            Ok(Value::Undefined)
+        })
+        .slot("enabled", Value::Bool(true), Type::Bool)
+        .slot("useHandCursor", Value::Bool(true), Type::Bool)
+        .slot("trackAsMenu", Value::Bool(false), Type::Bool)
+        .slot("soundTransform", Value::Null, Type::Any)
+        .accessor("upState", looks[0].0, looks[0].1)
+        .accessor("overState", looks[1].0, looks[1].1)
+        .accessor("downState", looks[2].0, looks[2].1)
+        .accessor("hitTestState", looks[3].0, looks[3].1)
+        .build();
+}
+
 pub fn register(vm: &mut Vm) {
     vm.define("flash.display", "IBitmapDrawable", "Object").interface().build();
     let visible: Accessor = flag!(visible);
     let (scale_x, scale_y): (Accessor, Accessor) = (pose!(scale_x), pose!(scale_y));
     vm.define("flash.display", "DisplayObject", "EventDispatcher")
         .init(display_init)
-        .slot("filters", Value::Null, Type::Any)
-        .slot("blendMode", Value::str("normal"), Type::Str)
+        .accessor("filters", get_filters, set_filters)
+        .accessor(
+            "blendMode",
+            |vm, this, _| {
+                let id = this_id(vm, this)?;
+                Ok(Value::str(host(vm).node(id).blend))
+            },
+            |vm, this, args| {
+                let id = this_id(vm, this)?;
+                let name = text_arg(vm, args, 0)?;
+                let names = ["shader"].into_iter().chain((1..=14).map(crate::filters::blend_name));
+                let Some(known) = names.into_iter().find(|n| **n == *name) else {
+                    let message = "Parameter blendMode must be one of the accepted values.";
+                    return Err(vm.error("ArgumentError", 2008, message));
+                };
+                host(vm).node_mut(id).blend = known;
+                Ok(Value::Undefined)
+            },
+        )
+        .accessor("scrollRect", get_scroll, set_scroll)
         .slot("cacheAsBitmap", Value::Bool(false), Type::Bool)
         .slot("opaqueBackground", Value::Null, Type::Any)
-        .slot("scale9Grid", Value::Null, Type::Any)
-        .slot("scrollRect", Value::Null, Type::Any)
+        .accessor(
+            "scale9Grid",
+            |vm, this, _| {
+                let id = this_id(vm, this)?;
+                let Some([l, t, r, b]) = host(vm).node(id).grid else { return Ok(Value::Null) };
+                let rect = [l, t, r - l, b - t].map(|n| n as f64 / 20.0);
+                Ok(make(vm, "Rectangle", &rect))
+            },
+            |vm, this, args| {
+                let id = this_id(vm, this)?;
+                let rect = match arg(args, 0) {
+                    Value::Object(o) => {
+                        let [x, y, w, h] = geom::fields(vm, &Value::Object(o)).map(to_twips);
+                        Some([x, y, x + w, y + h])
+                    }
+                    _ => None,
+                };
+                host(vm).node_mut(id).grid = rect;
+                Ok(Value::Undefined)
+            },
+        )
         .slot("accessibilityProperties", Value::Null, Type::Any)
         .slot("rotationX", Value::Number(0.0), Type::Number)
         .slot("rotationY", Value::Number(0.0), Type::Number)
+        .slot("rotationZ", Value::Number(0.0), Type::Number)
+        .slot("metaData", Value::Null, Type::Any)
         .slot("z", Value::Number(0.0), Type::Number)
         .slot("scaleZ", Value::Number(1.0), Type::Number)
         .accessor(
@@ -423,7 +571,20 @@ pub fn register(vm: &mut Vm) {
     vm.define("flash.display", "Sprite", "DisplayObjectContainer")
         .slot("buttonMode", Value::Bool(false), Type::Bool)
         .slot("useHandCursor", Value::Bool(true), Type::Bool)
-        .slot("hitArea", Value::Null, Type::Any)
+        .accessor(
+            "hitArea",
+            |vm, this, _| {
+                let id = this_id(vm, this)?;
+                let area = host(vm).node(id).hit_area;
+                Ok(object_of(vm, area))
+            },
+            |vm, this, args| {
+                let id = this_id(vm, this)?;
+                let area = node_of(vm, &arg(args, 0));
+                host(vm).node_mut(id).hit_area = area;
+                Ok(Value::Undefined)
+            },
+        )
         .slot("soundTransform", Value::Null, Type::Any)
         .getter("graphics", get_graphics)
         .getter("dropTarget", |_, _, _| Ok(Value::Null))
@@ -433,6 +594,7 @@ pub fn register(vm: &mut Vm) {
             Ok(Value::Undefined)
         })
         .build();
+    register_button(vm);
     register_clip(vm);
     register_stage(vm);
 
@@ -665,11 +827,16 @@ fn register_container(vm: &mut Vm) {
             if count == 0 && args.is_empty() {
                 return Ok(Value::Undefined);
             }
-            let from = index_arg(vm, args, 0, count)?;
+            let from = int_arg(vm, args, 0, 0)?;
             let to = int_arg(vm, args, 1, i32::MAX)?;
-            let to = if to == i32::MAX { count - 1 } else { index_arg(vm, args, 1, count)? };
-            for child in host(vm).node(id).children.get(from..=to).unwrap_or_default().to_vec() {
-                if host(vm).has(child) {
+            // Without an end, a start past the last child is no mistake.
+            let (from, to) = if to == i32::MAX && from >= 0 {
+                (from as usize, count)
+            } else {
+                (index_arg(vm, args, 0, count)?, index_arg(vm, args, 1, count)? + 1)
+            };
+            for child in host(vm).node(id).children.get(from..to).unwrap_or_default().to_vec() {
+                if host(vm).has(child) && host(vm).node(child).parent == Some(id) {
                     stage::remove_child(vm, child)?;
                 }
             }
@@ -742,21 +909,29 @@ fn register_container(vm: &mut Vm) {
             }
             Ok(vm.new_array(found))
         })
+        .method("stopAllMovieClips", |vm, this, _| {
+            let mut pending = vec![this_id(vm, this)?];
+            while let Some(id) = pending.pop() {
+                set_playing(vm, id, false);
+                pending.extend(host(vm).node(id).children.iter().copied());
+            }
+            Ok(Value::Undefined)
+        })
         .method("areInaccessibleObjectsUnderPoint", |_, _, _| Ok(Value::Bool(false)))
         .build();
 }
 
 // ----- Movie clips -----
 
-/// Frame number, counted from 0, for a frame number or label.
-fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<usize> {
+/// Frame number, counted from 1, for a frame number or label.
+fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<i64> {
     let number = match value {
         Value::Str(text) => {
             let clip = host(vm).node(id).clip.as_ref();
             let labels = clip.map(|c| c.frames.clone());
             let label = labels.iter().flat_map(|f| &f.labels).find(|(_, l)| l == text);
             if let Some((frame, _)) = label {
-                return Ok(*frame);
+                return Ok(*frame as i64 + 1);
             }
             let number = rp_avm2::value::parse_number(text);
             if number.is_nan() || text.is_empty() {
@@ -768,7 +943,7 @@ fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<usize> {
         }
         _ => vm.to_number(value)?,
     };
-    Ok((number as i64 - 1).max(0) as usize)
+    Ok(number as i64)
 }
 
 fn go(vm: &mut Vm, this: &Value, args: &[Value], play: bool) -> Res<Value> {
@@ -778,24 +953,19 @@ fn go(vm: &mut Vm, this: &Value, args: &[Value], play: bool) -> Res<Value> {
         return Err(vm.error("ArgumentError", 1063, message));
     }
     let frame = find_frame(vm, id, &args[0])?;
-    set_playing(vm, id, play);
-    stage::goto(vm, id, frame)?;
-    Ok(Value::Undefined)
-}
-
-fn set_playing(vm: &mut Vm, id: Id, playing: bool) {
-    if let Some(clip) = &mut host(vm).node_mut(id).clip {
-        clip.playing = playing;
+    if frame == 0 && stage::is_running(vm, id) {
+        return Ok(Value::Undefined);
     }
+    stage::goto(vm, id, (frame - 1).max(0) as usize, play)?;
+    Ok(Value::Undefined)
 }
 
 fn step(vm: &mut Vm, this: &Value, by: i64) -> Res<Value> {
     let id = this_id(vm, this)?;
-    set_playing(vm, id, false);
     let Some(clip) = &host(vm).node(id).clip else { return Ok(Value::Undefined) };
     let frame = clip.frame as i64 + by;
     if frame >= 0 && (frame as usize) < clip.frames.len() {
-        stage::goto(vm, id, frame as usize)?;
+        stage::goto(vm, id, frame as usize, false)?;
     }
     Ok(Value::Undefined)
 }
@@ -836,7 +1006,7 @@ fn labels(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
 
 fn frame_number(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
-    Ok(host(vm).node(id).clip.as_ref().map_or(0, |c| c.frame + 1).into())
+    Ok(host(vm).node(id).clip.as_ref().map_or(0, |c| (c.frame + 1).min(c.frames.commands.len())).into())
 }
 
 fn frame_count(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
@@ -872,7 +1042,7 @@ fn register_clip(vm: &mut Vm) {
         .getter("isPlaying", |vm, this, _| {
             let id = this_id(vm, this)?;
             let clip = host(vm).node(id).clip.as_ref();
-            Ok(clip.is_some_and(|c| c.playing && c.frames.len() > 1).into())
+            Ok(clip.is_some_and(|c| c.play_flag && c.frames.len() > 1).into())
         })
         .getter("currentLabel", |vm, this, _| {
             let id = this_id(vm, this)?;
@@ -900,6 +1070,9 @@ fn register_clip(vm: &mut Vm) {
         .method("stop", |vm, this, _| {
             let id = this_id(vm, this)?;
             set_playing(vm, id, false);
+            if let Some(clip) = &mut host(vm).node_mut(id).clip {
+                clip.play_flag = false;
+            }
             Ok(Value::Undefined)
         })
         .method("gotoAndPlay", |vm, t, a| go(vm, t, a, true))

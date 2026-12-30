@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::abc::{Exception, Reader, Trait, TraitKind};
+use crate::builtins::xml;
 use crate::value::{Key, Str, Value, wrap_i32};
 use crate::vm::{
     Code, Func, Kind, Native, PUBLIC, Prop, PropName, Res, Scope, Throw, Unit, Vm, pool,
@@ -37,6 +38,8 @@ struct Frame<'a> {
     stack: Vec<Value>,
     scopes: Vec<Scope>,
     pc: usize,
+    /// Default XML namespace to go back to, if this function changed it.
+    outer_space: Option<Str>,
 }
 
 /// Follows the code from its entry points, so junk bytes that never run are
@@ -261,12 +264,13 @@ impl Vm {
             stack: Vec::with_capacity(8),
             scopes: Vec::new(),
             pc: 0,
+            outer_space: None,
         };
         let depth = self.depth;
-        loop {
+        let result = loop {
             match self.execute(&mut frame, &code) {
-                Ok(value) if info.return_type == 0 => return Ok(value),
-                Ok(value) => return self.coerce(value, unit, info.return_type),
+                Ok(value) if info.return_type == 0 => break Ok(value),
+                Ok(value) => break self.coerce(value, unit, info.return_type),
                 Err(Throw::Value(error)) => {
                     self.depth = depth;
                     let offset = code.offsets[frame.pc - 1];
@@ -285,15 +289,19 @@ impl Vm {
                             break;
                         }
                     }
-                    let Some(target) = target else { return Err(Throw::Value(error)) };
+                    let Some(target) = target else { break Err(Throw::Value(error)) };
                     frame.pc = target as usize;
                     frame.stack.clear();
                     frame.scopes.clear();
                     frame.stack.push(error);
                 }
-                Err(fatal) => return Err(fatal),
+                Err(fatal) => break Err(fatal),
             }
+        };
+        if let Some(space) = frame.outer_space {
+            self.xml.default_space = space;
         }
+        result
     }
 
     pub fn matches(&self, value: &Value, kind: Kind) -> bool {
@@ -328,9 +336,12 @@ impl Vm {
                 {
                     let (uri, local) = (uri.clone(), local.clone());
                     attribute |= matches!(self.get(*o).slots.first(), Some(Value::Bool(true)));
-                    if let Some(uri) = uri {
-                        own_ns = Some(self.namespace(crate::vm::NsKind::Public, &uri));
-                    }
+                    own_ns = Some(match uri {
+                        Some(uri) => {
+                            Rc::new([self.namespace(crate::vm::NsKind::Public, &uri)]) as Rc<[_]>
+                        }
+                        None => Rc::new([]),
+                    });
                     Key::from_text(&local)
                 } else {
                     self.to_key(&value)?
@@ -344,7 +355,7 @@ impl Vm {
                 Rc::new([self.namespace_of(&value)?])
             }
         };
-        let ns = own_ns.map_or(ns, |ns| Rc::new([ns]) as Rc<[_]>);
+        let ns = own_ns.unwrap_or(ns);
         let mut result = PropName::new(ns, key);
         result.attribute = attribute;
         Ok(result)
@@ -382,7 +393,11 @@ impl Vm {
         let count = saved.len() + frame.scopes.len();
         for (index, scope) in saved.iter().chain(&frame.scopes).rev().enumerate() {
             let is_global = index + 1 == count;
-            let found = if scope.with || is_global {
+            let found = if scope.with && xml::is_xml(self, &scope.value) {
+                xml::has(self, &scope.value, name)
+                    || self.has_trait(&scope.value, name)
+                    || self.find_dynamic(&scope.value, &name.key).is_some()
+            } else if scope.with || is_global {
                 self.has_property(&scope.value, name)?
             } else {
                 self.has_trait(&scope.value, name)
@@ -494,7 +509,15 @@ impl Vm {
             let op = code.ops[f.pc];
             f.pc += 1;
             match op.code {
-                0x01 | 0x02 | 0x09 | 0x78 | 0xEF..=0xF3 => {}
+                0x78 => {
+                    let value = f.stack.last().cloned().unwrap_or_default();
+                    if !xml::is_xml(self, &value) {
+                        let what = self.describe_type(&value);
+                        let message = format!("Filter operator not supported on type {what}.");
+                        return Err(self.type_error(1123, &message));
+                    }
+                }
+                0x01 | 0x02 | 0x09 | 0xEF..=0xF3 => {}
                 0x03 => return Err(Throw::Value(f.pop())),
                 0x04 => {
                     let name = self.name(f, op.a)?;
@@ -517,8 +540,18 @@ impl Vm {
                         None => return Err(self.missing(&this, &name)),
                     }
                 }
-                0x06 => {}
-                0x07 => drop(f.pop()),
+                0x06 | 0x07 => {
+                    // Holds until the function returns.
+                    let space = if op.code == 0x06 {
+                        pool(&f.unit.abc.strings, op.a)?.clone()
+                    } else {
+                        let value = f.pop();
+                        let ns = self.namespace_of(&value)?;
+                        self.ns_names[ns.0 as usize].1.clone()
+                    };
+                    let old = std::mem::replace(&mut self.xml.default_space, space);
+                    f.outer_space.get_or_insert(old);
+                }
                 0x08 => f.locals[op.a as usize] = Value::Undefined,
 
                 0x10 => self.jump(f, op.a)?,
@@ -831,8 +864,12 @@ impl Vm {
                     f.push(scope);
                 }
                 0x59 => {
-                    self.name(f, op.a)?;
+                    let name = self.name(f, op.a)?;
                     let target = f.pop();
+                    if let Some(found) = xml::descendants(self, &target, name) {
+                        f.push(found);
+                        continue;
+                    }
                     let message = format!(
                         "Descendants operator (..) not supported on type {}",
                         self.describe_type(&target)
@@ -991,6 +1028,12 @@ impl Vm {
                 }
                 0x71 | 0x72 => {
                     let value = f.pop();
+                    if op.code == 0x71
+                        && let Some(markup) = xml::to_markup(self, &value)
+                    {
+                        f.push(markup);
+                        continue;
+                    }
                     let text = self.to_str(&value)?;
                     f.push(crate::builtins::escape_xml(&text, op.code == 0x72));
                 }
@@ -1259,6 +1302,9 @@ impl Vm {
                 }
                 items.len()
             }
+            Native::Xml(_) | Native::XmlList(_) => {
+                return Ok(if index < xml::length(self, target) { index + 1 } else { 0 });
+            }
             Native::Vector(vector) if index < vector.items.len() => return Ok(index + 1),
             Native::Vector(vector) => vector.items.len(),
             _ => 0,
@@ -1271,6 +1317,8 @@ impl Vm {
         match &self.get(object).native {
             Native::Array(items) => items.len(),
             Native::Vector(vector) => vector.items.len(),
+            Native::Xml(_) => 1,
+            Native::XmlList(list) => list.items.len(),
             _ => 0,
         }
     }
@@ -1294,6 +1342,9 @@ impl Vm {
         if self.is_native(target, "Proxy") {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextValue")));
             return self.call_property(target, &name, &[Value::Int(index as i32)]);
+        }
+        if xml::is_xml(self, target) {
+            return Ok(xml::item(self, target, index.wrapping_sub(1)));
         }
         let items = self.item_count(*o);
         let object = self.get(*o);
@@ -1356,6 +1407,7 @@ impl Vm {
             Value::Str(_) => "string",
             Value::Object(o) => match self.get(*o).native {
                 Native::Function(..) => "function",
+                Native::Xml(_) | Native::XmlList(_) => "xml",
                 _ => "object",
             },
         }
@@ -1364,6 +1416,11 @@ impl Vm {
     pub fn add_values(&mut self, a: &Value, b: &Value) -> Res<Value> {
         if a.is_number() && b.is_number() {
             return Ok(Value::Number(self.to_number(a)? + self.to_number(b)?));
+        }
+        if xml::is_xml(self, a)
+            && let Some(both) = xml::join(self, a, b)
+        {
+            return Ok(both);
         }
         let a = self.to_primitive(a, None)?;
         let b = self.to_primitive(b, None)?;
@@ -1395,11 +1452,15 @@ impl Vm {
         match (&self.get(a).native, &self.get(b).native) {
             (Native::Namespace(_, a), Native::Namespace(_, b)) => a == b,
             (Native::QName(a, x), Native::QName(b, y)) => a == b && x == y,
+            (Native::Xml(a), Native::Xml(b)) => a == b,
             _ => false,
         }
     }
 
     pub fn equals(&mut self, a: &Value, b: &Value) -> Res<bool> {
+        if xml::is_xml(self, a) || xml::is_xml(self, b) {
+            return xml::equals(self, a, b);
+        }
         Ok(match (a, b) {
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => {
                 a.is_nothing() && b.is_nothing()

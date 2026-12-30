@@ -320,7 +320,10 @@ fn remove_at(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     check_resize(vm, this)?;
     let mut values = own(vm, this);
     let index = int_arg(vm, args, 0, 0)?;
-    let at = if index < 0 { index as i64 + values.len() as i64 } else { index as i64 };
+    let mut at = if index < 0 { index as i64 + values.len() as i64 } else { index as i64 };
+    if at < 0 && vector_kind(vm, this).is_none() {
+        at = 0;
+    }
     if at < 0 || at >= values.len() as i64 {
         if vector_kind(vm, this).is_some() {
             return Err(vm.range_error(index as f64, values.len()));
@@ -377,8 +380,8 @@ fn index_of(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
 fn last_index_of(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let values = own(vm, this);
     let from = number_arg(vm, args, 1, f64::INFINITY)?;
-    let from = if from < 0.0 { from + values.len() as f64 } else { from };
-    if from < 0.0 || values.is_empty() {
+    let from = if from < 0.0 { (from + values.len() as f64).max(0.0) } else { from };
+    if values.is_empty() {
         return Ok((-1).into());
     }
     let from = (from as usize).min(values.len() - 1);

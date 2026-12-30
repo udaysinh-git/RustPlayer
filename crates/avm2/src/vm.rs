@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::abc::{self, Abc, Namespaces, Trait, TraitKind};
+use crate::builtins::xml;
 use crate::value::{Key, Obj, Str, Table, Value};
 
 pub enum Throw {
@@ -26,8 +27,8 @@ pub const PUBLIC: Ns = Ns(0);
 pub const AS3: Ns = Ns(1);
 pub const PROXY: Ns = Ns(2);
 
-const AS3_URI: &str = "http://adobe.com/AS3/2006/builtin";
-const PROXY_URI: &str = "http://www.adobe.com/2006/actionscript/flash/proxy";
+pub const AS3_URI: &str = "http://adobe.com/AS3/2006/builtin";
+pub const PROXY_URI: &str = "http://www.adobe.com/2006/actionscript/flash/proxy";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NsKind {
@@ -74,8 +75,9 @@ impl PropName {
         Self::new(Rc::new([PUBLIC]), Key::from_text(&Str::new(name)))
     }
 
+    /// No namespaces at all stands for any namespace.
     pub fn is_public(&self) -> bool {
-        self.ns.contains(&PUBLIC)
+        self.ns.is_empty() || self.ns.contains(&PUBLIC)
     }
 
     pub fn text(&self) -> Str {
@@ -159,6 +161,7 @@ pub struct VTable {
 
 impl VTable {
     pub fn find(&self, ns: &[Ns], name: &str) -> Option<Prop> {
+        let ns = if ns.is_empty() { &[PUBLIC] } else { ns };
         self.props.get(name)?.iter().find(|(n, _)| ns.contains(n)).map(|(_, p)| *p)
     }
 }
@@ -189,6 +192,8 @@ pub struct HostHooks {
     /// Reports every value that the numbered host object keeps alive.
     pub visit: Visit,
     pub free: fn(&mut dyn Any, u32),
+    /// Contents of a ByteArray class whose data is embedded in a file.
+    pub embedded: fn(&mut Vm, ClassId) -> Option<Vec<u8>>,
 }
 
 impl Object {
@@ -215,6 +220,10 @@ pub enum Native {
     RegExp(Box<Regex>),
     /// Data owned by the player outside the script engine.
     Host(u32),
+    Xml(xml::Id),
+    XmlList(Box<xml::List>),
+    /// Player data that refers to no script objects.
+    Shared(Rc<dyn Any>),
 }
 
 pub struct Vector {
@@ -228,6 +237,8 @@ pub struct Bytes {
     pub data: Vec<u8>,
     pub pos: usize,
     pub little_endian: bool,
+    /// Objects are written in the older format, AMF 0.
+    pub old_objects: bool,
 }
 
 pub struct Regex {
@@ -256,6 +267,8 @@ pub struct Class {
     pub protected: Option<Ns>,
     /// Type argument of a `Vector.<T>` class.
     pub element: Option<Kind>,
+    /// Where a class from a script was defined.
+    pub source: Option<(Rc<Unit>, u32)>,
 }
 
 /// One loaded ABC file.
@@ -311,7 +324,12 @@ pub struct Vm {
     /// When the running script must give control back.
     pub deadline: Option<Instant>,
     pub domain_memory: Option<Obj>,
+    /// Domain of the script code being run.
+    pub current_domain: usize,
     pub random: u64,
+    pub xml: xml::Arena,
+    /// Names given to classes for saving them.
+    pub aliases: Vec<(Str, ClassId)>,
     /// Backward jumps taken, to check the clock now and then.
     pub steps: u32,
     ns_ids: HashMap<(NsKind, Str), Ns>,
@@ -327,6 +345,8 @@ pub struct Vm {
     builtin_global: Option<Obj>,
     domains: Vec<Domain>,
     vectors: Vec<(Kind, ClassId)>,
+    /// Classes that name an interface which does not exist yet.
+    late_interfaces: Vec<(ClassId, PropName)>,
     native_classes: HashMap<String, ClassId>,
 }
 
@@ -356,7 +376,10 @@ impl Vm {
             depth: 0,
             deadline: None,
             domain_memory: None,
+            current_domain: 0,
             random: 0x9E37_79B9_7F4A_7C15,
+            xml: xml::Arena::default(),
+            aliases: Vec::new(),
             steps: 0,
             ns_ids: HashMap::new(),
             ns_names: Vec::new(),
@@ -370,6 +393,7 @@ impl Vm {
             builtin_global: None,
             domains: vec![Domain::default()],
             vectors: Vec::new(),
+            late_interfaces: Vec::new(),
             native_classes: HashMap::new(),
         };
         vm.namespace(NsKind::Public, &Str::new(""));
@@ -380,6 +404,15 @@ impl Vm {
     }
 
     pub fn namespace(&mut self, kind: NsKind, uri: &Str) -> Ns {
+        // Calls through a built in interface, like `flash.events:IEventDispatcher`.
+        // Its functions are plain public ones here.
+        if kind == NsKind::Public
+            && uri.starts_with("flash.")
+            && let Some((_, name)) = uri.split_once(":I")
+            && name.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            return PUBLIC;
+        }
         if let Some(ns) = self.ns_ids.get(&(kind, uri.clone())) {
             return *ns;
         }
@@ -555,6 +588,12 @@ impl Vm {
             if id == target || info.interfaces.contains(&target) {
                 return true;
             }
+            // Every vector of objects counts as a `Vector.<*>`.
+            if let (Some(own), Some(Kind::Any)) = (info.element, self.class(target).element)
+                && !matches!(own, Kind::Int | Kind::Uint | Kind::Number)
+            {
+                return true;
+            }
             current = info.base;
         }
         false
@@ -614,6 +653,11 @@ impl Vm {
             }
         }
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
+        if xml::is_xml(self, target)
+            && let Some(value) = xml::get(self, target, name)
+        {
+            return Ok(value);
+        }
         match self.find(&vt, name) {
             Some(prop) => self.get_trait(target, &vt, prop, name),
             None => self.get_dynamic(target, &vt, name),
@@ -778,6 +822,9 @@ impl Vm {
 
     fn store(&mut self, target: &Value, name: &PropName, value: Value, init: bool) -> Res<()> {
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
+        if xml::is_xml(self, target) {
+            return xml::set(self, target, name, &value);
+        }
         match self.find(&vt, name) {
             Some(prop) => self.set_trait(target, &vt, prop, name, value, init),
             None => self.set_dynamic(target, &vt, name, value),
@@ -895,6 +942,9 @@ impl Vm {
 
     pub fn delete_property(&mut self, target: &Value, name: &PropName) -> Res<bool> {
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
+        if xml::is_xml(self, target) {
+            return xml::delete(self, target, name);
+        }
         if self.find(&vt, name).is_some() {
             return Ok(false);
         }
@@ -921,6 +971,9 @@ impl Vm {
 
     /// True if the object itself has the property, ignoring prototypes.
     pub fn has_own(&self, target: &Value, name: &PropName) -> bool {
+        if xml::is_xml(self, target) {
+            return xml::has(self, target, name);
+        }
         if self.has_trait(target, name) {
             return true;
         }
@@ -955,6 +1008,12 @@ impl Vm {
             let mut all = vec![self.proxy_name(name)];
             all.extend_from_slice(args);
             return self.call_proxy(target, "callProperty", &all);
+        }
+        if prop.is_none() && xml::is_xml(self, target) {
+            return match self.find_dynamic(target, &name.key).filter(|f| self.is_callable(f)) {
+                Some(function) => self.call_value(&function, target, args),
+                None => xml::call_on_text(self, target, name, args),
+            };
         }
         let function = match prop {
             Some(prop) => self.get_trait(target, &vt, prop, name)?,
@@ -1014,7 +1073,12 @@ impl Vm {
         self.depth += 1;
         let result = match &func.code {
             Code::Native(code) => code(self, this, args),
-            Code::Abc(unit, method) => self.run(unit, *method, func, this, args),
+            Code::Abc(unit, method) => {
+                let caller = std::mem::replace(&mut self.current_domain, unit.domain);
+                let result = self.run(unit, *method, func, this, args);
+                self.current_domain = caller;
+                result
+            }
         };
         self.depth -= 1;
         result
@@ -1089,6 +1153,10 @@ impl Vm {
         self.domains.len() - 1
     }
 
+    pub fn parent_domain(&self, domain: usize) -> Option<usize> {
+        self.domains[domain].parent
+    }
+
     pub fn domain_count(&self) -> usize {
         self.domains.len()
     }
@@ -1102,7 +1170,8 @@ impl Vm {
         }
         chain.iter().rev().find_map(|d| {
             let found = self.domains[*d].names.get(text)?;
-            found.iter().find(|(ns, _)| name.ns.contains(ns)).map(|(_, d)| d.clone())
+            let wanted = |ns: &Ns| name.ns.contains(ns) || (name.ns.is_empty() && *ns == PUBLIC);
+            found.iter().find(|(ns, _)| wanted(ns)).map(|(_, d)| d.clone())
         })
     }
 
@@ -1160,6 +1229,7 @@ impl Vm {
         let mut names = Vec::new();
         for multiname in &abc.multinames {
             let ns: Option<Rc<[Ns]>> = match multiname.namespaces {
+                Namespaces::One(0) => Some(Rc::new([])),
                 Namespaces::One(index) => Some(Rc::new([*pool(&namespaces, index)?])),
                 Namespaces::Set(index) => {
                     let set = pool(&abc.namespace_sets, index)?;
@@ -1477,6 +1547,8 @@ impl Vm {
             {
                 interfaces.push(id);
                 interfaces.extend_from_slice(&self.class(id).interfaces.clone());
+            } else {
+                self.late_interfaces.push((ClassId(self.classes.len() as u32), fixed));
             }
         }
         let id = ClassId(self.classes.len() as u32);
@@ -1516,9 +1588,15 @@ impl Vm {
             is_final: info.is_final(),
             protected,
             element: None,
+            source: Some((unit.clone(), index)),
         };
         let inherited_protected = parent.and_then(|p| p.protected);
         self.classes.push(class);
+        if info.is_interface()
+            && let Some(name) = pool(&unit.names, info.name)?.fixed.clone()
+        {
+            self.connect_interface(id, &name);
+        }
 
         let mut parent_table = match parent_table {
             Some(table) => VTable {
@@ -1586,6 +1664,27 @@ impl Vm {
         Ok(Value::Object(object))
     }
 
+    /// Classes can be created before the interfaces they name. Once one of
+    /// those exists, add it to every class that was waiting for it.
+    fn connect_interface(&mut self, id: ClassId, name: &PropName) {
+        let mut added = vec![id];
+        added.extend_from_slice(&self.class(id).interfaces.clone());
+        let is_it = |wanted: &PropName| {
+            wanted.key == name.key && wanted.ns.iter().any(|ns| name.ns.contains(ns))
+        };
+        let (found, rest) = std::mem::take(&mut self.late_interfaces)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, wanted)| is_it(wanted));
+        self.late_interfaces = rest;
+        for (waiting, _) in found {
+            for (index, class) in self.classes.iter_mut().enumerate() {
+                if index == waiting.0 as usize || class.interfaces.contains(&waiting) {
+                    class.interfaces.extend_from_slice(&added);
+                }
+            }
+        }
+    }
+
     /// `Vector.<T>` for a given element type.
     pub fn vector_class(&mut self, kind: Kind) -> ClassId {
         if let Some((_, class)) = self.vectors.iter().find(|(k, _)| *k == kind) {
@@ -1630,6 +1729,7 @@ impl Vm {
             is_final: true,
             protected: None,
             element: Some(kind),
+            source: None,
         });
         self.vectors.push((kind, id));
         id
@@ -1739,6 +1839,7 @@ impl Vm {
 struct Marker<'a> {
     vm: &'a Vm,
     marked: Vec<bool>,
+    xml: Vec<bool>,
     tables: HashSet<u32>,
     pending: Vec<Obj>,
 }
@@ -1795,6 +1896,11 @@ impl Marker<'_> {
                         (hooks.visit)(&*vm.host, *id, &mut |v| self.value(v));
                     }
                 }
+                Native::Xml(id) => vm.xml.mark(*id, &mut self.xml),
+                Native::XmlList(list) => {
+                    let target = list.target.as_ref().map(|t| &t.0);
+                    list.items.iter().chain(target).for_each(|i| vm.xml.mark(*i, &mut self.xml));
+                }
                 _ => {}
             }
         }
@@ -1806,13 +1912,14 @@ impl Vm {
     /// running, because values held by running scripts are not looked at.
     /// Returns false if there was too little to clean up.
     pub fn collect(&mut self, roots: &[Value]) -> bool {
-        let live = self.objects.len() - self.free.len();
+        let live = self.objects.len() - self.free.len() + self.xml.live();
         if self.depth > 0 || live < self.live_after_collect * 2 + 50_000 {
             return false;
         }
         let mut marker = Marker {
             vm: self,
             marked: vec![false; self.objects.len()],
+            xml: vec![false; self.xml.slots()],
             tables: HashSet::new(),
             pending: Vec::new(),
         };
@@ -1833,7 +1940,8 @@ impl Vm {
             unit.activations.borrow().values().for_each(|t| marker.table(t));
         }
         marker.run();
-        let marked = marker.marked;
+        let (marked, marked_xml) = (marker.marked, marker.xml);
+        self.xml.sweep(&marked_xml);
         let mut freed_hosts = Vec::new();
         for (index, object) in self.objects.iter_mut().enumerate() {
             if marked[index] {
@@ -1849,7 +1957,7 @@ impl Vm {
         if let Some(hooks) = self.hooks {
             freed_hosts.into_iter().for_each(|id| (hooks.free)(&mut *self.host, id));
         }
-        self.live_after_collect = self.objects.len() - self.free.len();
+        self.live_after_collect = self.objects.len() - self.free.len() + self.xml.live();
         true
     }
 }
@@ -1910,6 +2018,7 @@ pub struct Builder<'a> {
     construct: Option<NativeFn>,
     is_final: bool,
     is_interface: bool,
+    interfaces: Vec<ClassId>,
 }
 
 impl Vm {
@@ -1950,11 +2059,16 @@ impl Vm {
             construct: None,
             is_final: false,
             is_interface: false,
+            interfaces: Vec::new(),
         }
     }
 
     /// Makes all native classes and functions visible to scripts.
-    pub fn publish(&mut self, functions: &[(&str, &str, NativeFn)], constants: &[(&str, Value)]) {
+    pub fn publish(
+        &mut self,
+        functions: &[(&str, &str, NativeFn)],
+        constants: &[(&str, &str, Value)],
+    ) {
         let mut entries: Vec<(Str, Str, Value)> = Vec::new();
         for class in self.native_classes.values() {
             let class = self.class(*class);
@@ -1964,8 +2078,8 @@ impl Vm {
             let function = self.native_function(name, *code);
             entries.push((Str::new(package), Str::new(name), function));
         }
-        for (name, value) in constants {
-            entries.push((Str::new(""), Str::new(name), value.clone()));
+        for (package, name, value) in constants {
+            entries.push((Str::new(package), Str::new(name), value.clone()));
         }
         let mut vt = VTable {
             id: self.table_id(),
@@ -2039,6 +2153,10 @@ impl Builder<'_> {
     }
     pub fn is_final(mut self) -> Self {
         self.is_final = true;
+        self
+    }
+    pub fn implements(mut self, names: &[&str]) -> Self {
+        self.interfaces.extend(names.iter().map(|n| self.vm.native_class(n)));
         self
     }
     pub fn interface(mut self) -> Self {
@@ -2200,11 +2318,12 @@ impl Builder<'_> {
             alloc: self.alloc.or(inherited).unwrap_or(|| Native::None),
             call: self.call,
             construct: self.construct,
-            interfaces: Vec::new(),
+            interfaces: self.interfaces,
             is_interface: self.is_interface,
             is_final: self.is_final,
             protected: None,
             element: None,
+            source: None,
         });
         vm.native_classes.insert(name.to_string(), id);
         if vm.native_classes.contains_key("Function") {

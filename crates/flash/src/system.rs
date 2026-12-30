@@ -5,12 +5,11 @@ use rp_avm2::builtins::{Function, arg, nothing, text_arg};
 use rp_avm2::{Kind, Res, Value, Vm};
 
 use crate::events::set;
-use crate::stage::{host, player};
+use crate::stage::host;
 
 pub const FUNCTIONS: &[Function] = &[
     ("flash.net", "navigateToURL", open_link),
     ("flash.net", "sendToURL", nothing),
-    ("flash.net", "registerClassAlias", nothing),
     ("flash.system", "fscommand", nothing),
 ];
 
@@ -185,31 +184,6 @@ pub fn register(vm: &mut Vm) {
         .method("allowDomain", nothing)
         .method("allowInsecureDomain", nothing)
         .build();
-    let mut builder = vm
-        .define("flash.display", "LoaderInfo", "EventDispatcher")
-        .getter("content", |vm, _, _| {
-            let player = player(vm);
-            let root = player.root.and_then(|id| player.node(id).object);
-            Ok(root.map_or(Value::Null, Value::Object))
-        })
-        .method("getLoaderInfoByDefinition", nothing);
-    for name in ["parameters", "loader", "applicationDomain", "sharedEvents", "bytes"] {
-        builder = builder.slot(name, Value::Null, Kind::Any);
-    }
-    for name in ["sameDomain", "childAllowsParent", "parentAllowsChild"] {
-        builder = builder.slot(name, Value::Bool(true), Kind::Bool);
-    }
-    for name in ["bytesLoaded", "bytesTotal", "width", "height", "swfVersion"] {
-        builder = builder.slot(name, Value::Int(0), Kind::Int);
-    }
-    builder
-        .slot("actionScriptVersion", Value::Uint(3), Kind::Uint)
-        .slot("frameRate", Value::Number(0.0), Kind::Number)
-        .slot("url", Value::Null, Kind::Str)
-        .slot("loaderURL", Value::Null, Kind::Str)
-        .slot("contentType", Value::str("application/x-shockwave-flash"), Kind::Str)
-        .slot("isURLInaccessible", Value::Bool(false), Kind::Bool)
-        .build();
 }
 
 fn memory(vm: &Vm) -> u32 {
@@ -312,33 +286,4 @@ fn register_ui(vm: &mut Vm) {
             Ok(Value::Undefined)
         })
         .build();
-}
-
-/// Describes the main movie to scripts.
-pub fn start(vm: &mut Vm, library: usize) {
-    let info = Value::Object(vm.alloc(vm.native_class("LoaderInfo")));
-    let player = host(vm);
-    let (width, height, rate) = (player.width, player.height, player.frame_rate);
-    let (version, size) = {
-        let library = &player.libraries[library];
-        (library.version, library.size)
-    };
-    let parameters = Value::Object(vm.new_object());
-    let shared = Value::Object(vm.alloc(vm.native_class("EventDispatcher")));
-    for (name, value) in [
-        ("width", Value::Number(width)),
-        ("height", Value::Number(height)),
-        ("frameRate", Value::Number(rate)),
-        ("swfVersion", Value::from(version as i32)),
-        ("bytesLoaded", Value::from(size)),
-        ("bytesTotal", Value::from(size)),
-        ("url", Value::str("file:///game.swf")),
-        ("loaderURL", Value::str("file:///game.swf")),
-        ("parameters", parameters),
-        ("sharedEvents", shared),
-    ] {
-        // These are plain variables, so setting them cannot fail.
-        let _ = set(vm, &info, name, value);
-    }
-    host(vm).kept.insert("loaderInfo", info);
 }
