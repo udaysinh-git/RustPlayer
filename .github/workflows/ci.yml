@@ -58,6 +58,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash .github/scripts/samples.sh target/release/rustplayer samples
       - name: ActionScript 3 conformance
+        timeout-minutes: 8
         if: runner.os == 'Linux'
         run: bash .github/scripts/conformance.sh target/release/rustplayer conformance.txt
       - uses: actions/upload-artifact@v7

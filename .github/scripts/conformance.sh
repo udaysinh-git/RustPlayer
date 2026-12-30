@@ -10,17 +10,25 @@ baseline=$(cat "$(dirname "$0")/conformance-baseline.txt")
 work=$(mktemp -d)
 report=$(realpath -m "$2")
 
-git clone -q --filter=blob:none --no-checkout https://github.com/ruffle-rs/ruffle "$work/ruffle"
-cd "$work/ruffle"
-git sparse-checkout set --no-cone /tests/tests/swfs/avm2/ /tests/tests/swfs/from_avmplus/
-git checkout -q "$revision"
+fetch() {
+  rm -rf "$work/ruffle"
+  git init -q "$work/ruffle"
+  cd "$work/ruffle"
+  git remote add origin https://github.com/ruffle-rs/ruffle
+  git sparse-checkout set --no-cone /tests/tests/swfs/avm2/ /tests/tests/swfs/from_avmplus/
+  timeout 60 git fetch -q --depth 1 --filter=blob:none origin "$revision" &&
+    timeout 120 git checkout -q FETCH_HEAD
+}
+# Downloads sometimes stall, so give up early and try again.
+fetch || fetch || fetch
+echo "Test suite downloaded after $SECONDS seconds"
 cd tests/tests/swfs
 
 check() {
   local dir=$1 result
   local out
   out=$(mktemp)
-  timeout 20 "$player" trace "$dir/test.swf" >"$out" 2>"$out.err" && result=0 || result=$?
+  timeout -k 2 20 "$player" trace "$dir/test.swf" >"$out" 2>"$out.err" && result=0 || result=$?
   if diff -q --strip-trailing-cr "$dir/output.txt" "$out" >/dev/null; then
     echo "PASS $dir"
   else
@@ -35,6 +43,8 @@ check() {
   rm -f "$out" "$out.err"
 }
 export -f check
+# Keep a runaway program from using up the machine's memory.
+ulimit -v 4000000
 export player
 
 find avm2 from_avmplus -name output.txt -printf '%h\n' | sort |
@@ -50,6 +60,7 @@ total=$(wc -l <"$report")
          total[g]++; if ($1 == "PASS") pass[g]++ }
        END { for (g in total) printf "| %s | %d | %d |\n", g, pass[g], total[g] }' "$report" | sort
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "Finished after $SECONDS seconds"
 echo "Most common failures:"
 grep '^FAIL' "$report" | cut -d'|' -f2- | cut -c1-110 | sort | uniq -c | sort -rn | head -60 || true
 if [ "$passed" -lt "$baseline" ]; then
