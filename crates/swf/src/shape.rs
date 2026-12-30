@@ -19,6 +19,8 @@ pub struct Gradient {
     /// Position of the bright spot in a radial gradient, -1 to 1.
     pub focal_point: f32,
     pub spread: Spread,
+    /// Blend between stops in linear light instead of plain sRGB values.
+    pub linear_rgb: bool,
     /// Position from 0 to 1, then colour.
     pub stops: Vec<(f32, Color)>,
 }
@@ -189,7 +191,14 @@ fn read_fill(r: &mut Reader, version: u8) -> Result<Fill> {
             }
             let focal_point =
                 if kind == 0x13 { r.u16()? as i16 as f32 / 256.0 } else { 0.0 };
-            Ok(Fill::Gradient(Gradient { matrix, radial: kind != 0x10, focal_point, spread, stops }))
+            Ok(Fill::Gradient(Gradient {
+                matrix,
+                radial: kind != 0x10,
+                focal_point,
+                spread,
+                linear_rgb: header >> 4 & 3 == 1,
+                stops,
+            }))
         }
         0x40..=0x43 => {
             r.u16()?;

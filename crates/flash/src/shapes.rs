@@ -174,8 +174,11 @@ fn shader(fill: &Fill, color: ColorTransform) -> Option<Shader<'static>> {
 
 fn gradient_shader(gradient: &Gradient, color: ColorTransform) -> Option<Shader<'static>> {
     let last = apply(color, gradient.stops.last()?.1);
-    let stops = gradient.stops.iter().map(|(at, c)| GradientStop::new(*at, apply(color, *c)));
-    let stops: Vec<_> = stops.collect();
+    let mut stops: Vec<_> = gradient.stops.iter().map(|(at, c)| (*at, apply(color, *c))).collect();
+    if gradient.linear_rgb {
+        stops = blend_in_linear_light(&stops);
+    }
+    let stops = stops.into_iter().map(|(at, c)| GradientStop::new(at, c)).collect();
     let spread = match gradient.spread {
         Spread::Pad => SpreadMode::Pad,
         Spread::Reflect => SpreadMode::Reflect,
@@ -206,9 +209,59 @@ fn gradient_shader(gradient: &Gradient, color: ColorTransform) -> Option<Shader<
     Some(shader.unwrap_or(Shader::SolidColor(last)))
 }
 
+/// The renderer only blends sRGB values, so follow the linear light curve by
+/// adding stops along it.
+fn blend_in_linear_light(stops: &[(f32, Color)]) -> Vec<(f32, Color)> {
+    const STEPS: usize = 16;
+    let mut out = Vec::with_capacity(stops.len() * STEPS);
+    for pair in stops.windows(2) {
+        let [(from, a), (to, b)] = [pair[0], pair[1]];
+        out.push((from, a));
+        if to <= from {
+            continue;
+        }
+        for step in 1..STEPS {
+            let t = step as f32 / STEPS as f32;
+            let mix = |a: f32, b: f32| a + (b - a) * t;
+            let curve = |a, b| to_srgb(mix(to_linear(a), to_linear(b))).clamp(0.0, 1.0);
+            let color = Color::from_rgba(
+                curve(a.red(), b.red()),
+                curve(a.green(), b.green()),
+                curve(a.blue(), b.blue()),
+                mix(a.alpha(), b.alpha()).clamp(0.0, 1.0),
+            );
+            out.push((mix(from, to), color.unwrap_or(a)));
+        }
+    }
+    out.extend(stops.last());
+    out
+}
+
+fn to_linear(value: f32) -> f32 {
+    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+}
+
+fn to_srgb(value: f32) -> f32 {
+    if value <= 0.003_130_8 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
+}
+
 fn apply(transform: ColorTransform, color: [u8; 4]) -> Color {
     let channel = |i: usize| {
         (color[i] as f32 / 255.0 * transform.multiply[i] + transform.add[i]).clamp(0.0, 1.0)
     };
     Color::from_rgba(channel(0), channel(1), channel(2), channel(3)).unwrap_or(Color::TRANSPARENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_light_is_brighter_in_the_middle() {
+        let stops = [(0.0, Color::BLACK), (1.0, Color::WHITE)];
+        let blended = blend_in_linear_light(&stops);
+        assert_eq!((blended[0], blended[16]), (stops[0], stops[1]));
+        assert_eq!(blended[8].0, 0.5);
+        assert!((blended[8].1.red() - 0.735).abs() < 0.01);
+    }
 }

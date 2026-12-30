@@ -6,6 +6,8 @@ A desktop player for old Flash games (`.swf`) and console games, with its engine
 
 Adobe ended support for Flash Player in December 2020 and blocked Flash content from running in it in January 2021. RustPlayer is being built to play those games without the original plugin.
 
+It targets Windows and Linux. macOS may come later.
+
 **Most Flash games do not work yet.** RustPlayer can draw and animate simple Flash files, but it does not run ActionScript, which nearly every Flash game needs.
 
 ## Progress
