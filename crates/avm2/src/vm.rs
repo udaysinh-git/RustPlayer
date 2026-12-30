@@ -404,6 +404,15 @@ impl Vm {
     }
 
     pub fn namespace(&mut self, kind: NsKind, uri: &Str) -> Ns {
+        // Calls through a built in interface, like `flash.events:IEventDispatcher`.
+        // Its functions are plain public ones here.
+        if kind == NsKind::Public
+            && uri.starts_with("flash.")
+            && let Some((_, name)) = uri.split_once(":I")
+            && name.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            return PUBLIC;
+        }
         if let Some(ns) = self.ns_ids.get(&(kind, uri.clone())) {
             return *ns;
         }

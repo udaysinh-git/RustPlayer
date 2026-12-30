@@ -862,7 +862,10 @@ pub fn register(vm: &mut Vm) {
             crate::display::display_init(vm, this, &[])?;
             let id = crate::display::this_id(vm, this)?;
             // Bitmaps placed by a timeline already know what they show.
-            if let Some(data) = args.first() {
+            // Classes for embedded images pass on a null for them.
+            if let Some(data) = args.first()
+                && (!data.is_nothing() || host(vm).node(id).picture.is_none())
+            {
                 set_data(vm, this, std::slice::from_ref(data))?;
             }
             if let Some(snapping) = args.get(1).filter(|v| !v.is_nothing()) {

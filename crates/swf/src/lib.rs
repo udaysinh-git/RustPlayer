@@ -417,7 +417,9 @@ fn read_place(r: &mut Reader, version3: bool) -> Result<Place> {
     let extra = if version3 { r.u8()? } else { 0 };
     let depth = r.u16()?;
     let mut class = None;
-    if extra & 0x08 != 0 || (extra & 0x10 != 0 && has(1)) {
+    // The specification also promises a name for placed images, but files made
+    // by Flash itself have none.
+    if extra & 0x08 != 0 {
         class = Some(r.string()?);
     }
     let character = if has(1) { Some(r.u16()?) } else { None };

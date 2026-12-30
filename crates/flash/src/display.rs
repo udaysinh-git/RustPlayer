@@ -827,11 +827,16 @@ fn register_container(vm: &mut Vm) {
             if count == 0 && args.is_empty() {
                 return Ok(Value::Undefined);
             }
-            let from = index_arg(vm, args, 0, count)?;
+            let from = int_arg(vm, args, 0, 0)?;
             let to = int_arg(vm, args, 1, i32::MAX)?;
-            let to = if to == i32::MAX { count - 1 } else { index_arg(vm, args, 1, count)? };
-            for child in host(vm).node(id).children.get(from..=to).unwrap_or_default().to_vec() {
-                if host(vm).has(child) {
+            // Without an end, a start past the last child is no mistake.
+            let (from, to) = if to == i32::MAX && from >= 0 {
+                (from as usize, count)
+            } else {
+                (index_arg(vm, args, 0, count)?, index_arg(vm, args, 1, count)? + 1)
+            };
+            for child in host(vm).node(id).children.get(from..to).unwrap_or_default().to_vec() {
+                if host(vm).has(child) && host(vm).node(child).parent == Some(id) {
                     stage::remove_child(vm, child)?;
                 }
             }
