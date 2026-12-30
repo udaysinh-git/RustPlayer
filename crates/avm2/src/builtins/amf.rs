@@ -639,15 +639,17 @@ impl<'a> Reader<'a> {
             let value = self.value(vm)?;
             put(vm, &object, name, value)?;
         }
-        while traits.dynamic {
+        if !traits.dynamic {
+            return Ok(object);
+        }
+        loop {
             let name = self.text(vm)?;
             if name.is_empty() {
-                break;
+                return Ok(object);
             }
             let value = self.value(vm)?;
             put(vm, &object, &name, value)?;
         }
-        Ok(object)
     }
 
     // ----- Version 0 -----

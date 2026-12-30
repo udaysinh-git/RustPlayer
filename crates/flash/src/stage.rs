@@ -1025,6 +1025,13 @@ fn class_for(vm: &mut Vm, id: Id) -> Res<ClassId> {
         class = vm.find_class(domain, &name)?.and_then(|c| vm.class_id(&c));
     } else if character > 0 || is_root(host(vm), id) {
         class = linked_class(vm, library, character)?;
+        let sprite = vm.native_class("Sprite");
+        if let Some(wrong) = class.filter(|c| character == 0 && !vm.is_subclass(*c, sprite)) {
+            let name = vm.qualified_name(wrong);
+            vm.output.push(format!(
+                "TypeError: Error #2023: Class {name}$ must inherit from Sprite to link to the root."
+            ));
+        }
     }
     let base = vm.native_class("DisplayObject");
     Ok(class.filter(|c| vm.is_subclass(*c, base)).unwrap_or(default))
