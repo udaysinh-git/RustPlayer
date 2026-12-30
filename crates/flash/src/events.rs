@@ -236,7 +236,7 @@ pub fn register(vm: &mut Vm) {
         })
         .method("willTrigger", |vm, this, args| {
             let kind = text_arg(vm, args, 0)?;
-            let path = path(vm, this);
+            let path = path(vm, this, this);
             Ok(path.iter().any(|v| listens(vm, v, &kind)).into())
         })
         .method("toString", rp_avm2::builtins::object_to_string)
