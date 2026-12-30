@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, avm2]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -52,8 +52,8 @@ jobs:
             ${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/Cargo.toml') }}-
             ${{ runner.os }}-${{ github.job }}-
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --workspace
-      - run: cargo build --release
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
       - name: Draw sample movies
         if: runner.os == 'Linux'
         run: bash .github/scripts/samples.sh target/release/rustplayer samples
@@ -65,11 +65,6 @@ jobs:
         with:
           name: conformance
           path: conformance.txt
-      - uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux' && !cancelled()
-        with:
-          name: lockfile
-          path: Cargo.lock
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:

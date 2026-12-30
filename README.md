@@ -8,7 +8,7 @@ Adobe ended support for Flash Player in December 2020 and blocked Flash content 
 
 It targets Windows and Linux. macOS may come later.
 
-**Most Flash games do not work yet.** RustPlayer can draw and animate simple Flash files, but it does not run ActionScript, which nearly every Flash game needs.
+**Most Flash games do not work yet.** RustPlayer can draw and animate simple Flash files. It can also run ActionScript 3 code, but that code cannot control the screen, read the mouse or play sound yet.
 
 ## Progress
 
@@ -23,10 +23,15 @@ Last updated: 31 December 2026
 - [ ] Masks and morph shapes
 - [ ] Text and fonts
 - [ ] Mouse, keyboard and buttons
-- [ ] ActionScript 1 and 2
+- [x] ActionScript 3 language: classes, closures, exceptions, regular expressions, JSON, byte arrays
+- [ ] ActionScript 3 control of the display list, events and timers (next)
+- [ ] ActionScript 3 XML
+- [ ] Loading a game packed inside another SWF
 - [ ] Sound
 - [ ] Saved games
-- [ ] ActionScript 3
+- [ ] ActionScript 1 and 2
+
+CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,242 match so far. Most of the others need player features from the list above.
 
 ### Other systems
 
@@ -44,6 +49,7 @@ There are no releases yet. Open the latest successful run on the [Actions page](
 rustplayer game.swf                 play a file
 rustplayer info game.swf            list what a Flash file contains and what is missing
 rustplayer shot game.swf out.png 10 save frame 10 as an image
+rustplayer trace game.swf           run the ActionScript 3 code and print its output
 ```
 
 Press Escape to quit. The CHIP-8 keypad is on `1234`, `QWER`, `ASDF` and `ZXCV`.
@@ -67,6 +73,7 @@ The player does not run in an operating system sandbox, and nobody has audited i
 | --- | --- |
 | `crates/core` | The interface every engine implements |
 | `crates/swf` | SWF file reader |
+| `crates/avm2` | ActionScript 3 engine |
 | `crates/flash` | Flash timeline and drawing |
 | `crates/chip8` | CHIP-8 engine |
 | `crates/app` | Window, keyboard and command line |

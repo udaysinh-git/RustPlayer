@@ -489,6 +489,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "regress"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "rp-avm2"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "regress",
+ "rp-core",
+]
+
+[[package]]
 name = "rp-chip8"
 version = "0.1.0"
 dependencies = [
@@ -503,6 +521,7 @@ version = "0.1.0"
 name = "rp-flash"
 version = "0.1.0"
 dependencies = [
+ "rp-avm2",
  "rp-core",
  "rp-swf",
  "tiny-skia",
