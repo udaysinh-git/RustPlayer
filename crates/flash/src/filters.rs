@@ -402,7 +402,7 @@ fn average(line: &[[u8; 4]], size: usize, mut out: impl FnMut(usize, [u8; 4])) {
     let before = size / 2;
     let after = size - before;
     let mut sum = [0u32; 4];
-    let mut change = |sum: &mut [u32; 4], index: Option<usize>, add: bool| {
+    let change = |sum: &mut [u32; 4], index: Option<usize>, add: bool| {
         if let Some(pixel) = index.and_then(|i| line.get(i)) {
             for (total, value) in sum.iter_mut().zip(pixel) {
                 *total = if add { *total + *value as u32 } else { *total - *value as u32 };

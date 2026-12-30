@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rp_avm2::vm::{ClassId, HostHooks};
 use rp_avm2::{Native, Obj, PropName, Res, Str, Throw, Value, Vm};
-use rp_swf::{Character, ColorTransform, Command, Filter, Matrix, Movie, Place};
+use rp_swf::{Character, ColorTransform, Command, Filter, Matrix, Movie, Place, SoundFormat};
 
 use crate::bitmap::{Picture, Surface};
 use crate::events;
@@ -18,6 +18,7 @@ use crate::geom::{apply_bounds, concat, invert};
 use crate::graphics::Canvas;
 use crate::loader::Load;
 use crate::shapes::{Drawing, Paint, Part, merge, transform};
+use crate::sound::{self, Mixer, Track};
 use crate::time::Timer;
 
 /// Number of a display object.
@@ -39,6 +40,11 @@ pub struct Library {
     /// have one for each ratio.
     drawings: RefCell<HashMap<(u16, u16), Rc<Drawing>>>,
     pictures: RefCell<HashMap<u16, Option<Picture>>>,
+    tracks: RefCell<HashMap<u16, Rc<Track>>>,
+    /// Format of the soundtrack of the main timeline.
+    stream: Option<SoundFormat>,
+    soundtrack: RefCell<Option<Rc<Track>>>,
+    frame_rate: f32,
     pub timeline: Rc<Frames>,
     pub symbols: HashMap<u16, String>,
     /// Entry points to run when the main timeline reaches a frame.
@@ -78,6 +84,37 @@ impl Library {
             Item::Font(face) => Some(face.clone()),
             _ => None,
         }
+    }
+
+    pub fn track(&self, id: u16) -> Option<Rc<Track>> {
+        if let Some(known) = self.tracks.borrow().get(&id) {
+            return Some(known.clone());
+        }
+        let Some(Item::Other(Character::Sound(sound))) = self.characters.get(&id) else {
+            return None;
+        };
+        let track = Track::new(sound);
+        self.tracks.borrow_mut().insert(id, track.clone());
+        Some(track)
+    }
+
+    /// The whole soundtrack, and the first frame that has a part of it.
+    fn soundtrack(&self) -> Option<(Rc<Track>, usize)> {
+        let format = self.stream?;
+        let has = |c: &Command| matches!(c, Command::Stream(_));
+        let first = self.timeline.commands.iter().position(|f| f.iter().any(has))?;
+        let mut kept = self.soundtrack.borrow_mut();
+        let track = kept.get_or_insert_with(|| {
+            let commands = self.timeline.commands.iter().flatten();
+            let blocks: Vec<&[u8]> = commands
+                .filter_map(|c| match c {
+                    Command::Stream(data) => Some(data.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            Track::stream(format, &blocks)
+        });
+        Some((track.clone(), first))
     }
 
     pub fn data(&self, id: u16) -> Option<&[u8]> {
@@ -326,6 +363,7 @@ pub struct Player {
     pub broadcast: HashMap<Str, Vec<Obj>>,
     /// Every event type that something has ever listened for.
     pub listened: HashSet<Str>,
+    pub mixer: Mixer,
     pub timers: Vec<Timer>,
     pub next_timer: u32,
     /// Milliseconds since the movie started.
@@ -373,6 +411,7 @@ impl Player {
             later: Vec::new(),
             broadcast: HashMap::new(),
             listened: HashSet::new(),
+            mixer: Mixer::default(),
             timers: Vec::new(),
             next_timer: 1,
             time: 0.0,
@@ -659,6 +698,7 @@ pub fn collect(vm: &mut Vm) {
     for id in used.into_iter().flatten().filter(|id| player.has(*id)) {
         roots.extend(player.node(id).object.map(Value::Object));
     }
+    roots.extend(player.mixer.values());
     roots.extend(player.opened.iter().cloned());
     player.loads.iter().for_each(|l| roots.extend(l.values()));
     player.later.iter().for_each(|(a, b)| roots.extend([a.clone(), b.clone()]));
@@ -736,6 +776,10 @@ pub fn load(vm: &mut Vm, movie: Movie, domain: usize) -> Res<usize> {
         characters,
         drawings: RefCell::default(),
         pictures: RefCell::default(),
+        tracks: RefCell::default(),
+        stream: movie.stream,
+        soundtrack: RefCell::default(),
+        frame_rate: movie.frame_rate,
         timeline: Frames::new(movie.timeline),
         symbols,
         scripts,
@@ -1147,8 +1191,22 @@ fn apply_frame(vm: &mut Vm, id: Id, frame: usize) {
                 }
             }
             Command::Place(place) => run_place(vm, id, place, frame),
-            Command::Sound(_) | Command::Stream(_) => {}
+            Command::Sound(start) => {
+                let library = host(vm).node(id).library;
+                sound::timeline(vm, library, start);
+            }
+            Command::Stream(_) => play_soundtrack(vm, id, frame),
         }
+    }
+}
+
+fn play_soundtrack(vm: &mut Vm, id: Id, frame: usize) {
+    let library = host(vm).library(id);
+    if is_root(host(vm), id)
+        && let Some((track, first)) = library.soundtrack()
+    {
+        let seconds = frame.saturating_sub(first) as f64 / library.frame_rate.max(1.0) as f64;
+        sound::stream(vm, id, track, seconds);
     }
 }
 
@@ -1237,6 +1295,7 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
     clip.frame = target;
     clip.queued = true;
     let frames = clip.frames.clone();
+    sound::stop_stream(vm, id);
     let mut state: HashMap<u16, (Place, usize)> = HashMap::new();
     for (frame, commands) in frames.commands.iter().enumerate().take(target + 1) {
         for command in commands {

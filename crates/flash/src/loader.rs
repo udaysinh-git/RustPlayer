@@ -35,7 +35,7 @@ fn later(vm: &mut Vm, target: &Value, class: &str, kind: &str, rest: &[Value]) -
 }
 
 /// Tells a script that an address could not be reached.
-fn refuse(vm: &mut Vm, target: &Value, request: &Value) -> Res<Value> {
+pub fn refuse(vm: &mut Vm, target: &Value, request: &Value) -> Res<Value> {
     if request.is_nothing() {
         return Err(vm.type_error(2007, "Parameter request must be non-null."));
     }

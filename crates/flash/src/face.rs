@@ -29,7 +29,6 @@ pub struct Face {
     pub em: f32,
     pub ascent: f32,
     pub descent: f32,
-    pub leading: f32,
     glyphs: RefCell<HashMap<char, Option<Rc<Glyph>>>>,
 }
 
@@ -47,7 +46,6 @@ impl Face {
             em: font.em,
             ascent,
             descent,
-            leading: font.leading,
             glyphs: RefCell::default(),
             source: Source::Swf(font, codes),
         })
@@ -62,7 +60,6 @@ impl Face {
             em: face.units_per_em() as f32,
             ascent: face.ascender() as f32,
             descent: -face.descender() as f32,
-            leading: 0.0,
             glyphs: RefCell::default(),
             source: Source::System(Box::new(face)),
         }))

@@ -12,6 +12,7 @@ mod input;
 mod layout;
 mod loader;
 mod shapes;
+mod sound;
 mod stage;
 mod system;
 mod time;
@@ -64,6 +65,7 @@ impl Flash {
         filters::register(&mut vm);
         field::register(&mut vm);
         loader::register(&mut vm);
+        sound::register(&mut vm);
         time::register(&mut vm);
         system::register(&mut vm);
         let functions = [builtins::FUNCTIONS, time::FUNCTIONS, system::FUNCTIONS].concat();
@@ -121,6 +123,7 @@ impl Flash {
         input::handle(vm, input)?;
         stage::run_frame(vm)?;
         let elapsed = 1000.0 / host(vm).frame_rate;
+        sound::advance(vm, elapsed)?;
         time::advance(vm, elapsed)
     }
 
@@ -165,6 +168,10 @@ impl Machine for Flash {
 
     fn framebuffer(&self) -> &[u32] {
         &self.pixels
+    }
+
+    fn audio(&mut self) -> Vec<f32> {
+        std::mem::take(&mut host(&mut self.vm).mixer.output)
     }
 
     fn messages(&mut self) -> Vec<String> {

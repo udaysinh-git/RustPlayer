@@ -1,3 +1,4 @@
+mod audio;
 mod keys;
 
 use std::collections::BTreeMap;
@@ -118,6 +119,13 @@ fn play(path: &str) -> Result<()> {
     };
     let mut window = Window::new(&format!("{name} - RustPlayer"), width, height, options)?;
     window.set_target_fps(0);
+    let speaker = match audio::Speaker::new() {
+        Ok(speaker) => Some(speaker),
+        Err(error) => {
+            eprintln!("Playing without sound: {error}");
+            None
+        }
+    };
     let mut next = Instant::now();
     let mut input = Input::default();
     while window.is_open() && !window.is_key_down(Key::Escape) {
@@ -126,6 +134,10 @@ fn play(path: &str) -> Result<()> {
         if now >= next {
             machine.run_frame(&input)?;
             input = Input { mouse: input.mouse, mouse_down: input.mouse_down, ..Input::default() };
+            let sound = machine.audio();
+            if let Some(speaker) = &speaker {
+                speaker.push(&sound);
+            }
             for line in machine.messages() {
                 println!("{line}");
             }

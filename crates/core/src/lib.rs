@@ -55,6 +55,11 @@ pub trait Machine {
     fn run_frame(&mut self, input: &Input) -> Result<()>;
     /// Row by row pixels as `0x00RRGGBB`, `width * height` long.
     fn framebuffer(&self) -> &[u32];
+    /// Sound made since the last call: left and right in turn, 44,100 of each
+    /// per second, between -1 and 1.
+    fn audio(&mut self) -> Vec<f32> {
+        Vec::new()
+    }
     /// Lines the game printed since the last call, for developers.
     fn messages(&mut self) -> Vec<String> {
         Vec::new()

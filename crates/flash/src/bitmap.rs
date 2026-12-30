@@ -635,7 +635,7 @@ fn merge(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
             let mut result = 0;
             for (weight, shift) in weights.iter().zip([16, 8, 0, 24]) {
                 let (n, o) = (new >> shift & 0xFF, old >> shift & 0xFF);
-                result |= (n * weight + o * (256 - weight)) / 256 << shift;
+                result |= ((n * weight + o * (256 - weight)) / 256) << shift;
             }
             target.set(tx, ty, premultiply(result));
         }
