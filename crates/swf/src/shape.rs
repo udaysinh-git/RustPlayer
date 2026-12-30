@@ -1,6 +1,6 @@
 use rp_core::{Error, Result};
 
-use crate::{Color, Matrix, Reader};
+use crate::{Color, Matrix, Reader, Rect};
 
 pub type Point = (i32, i32);
 
@@ -75,12 +75,13 @@ pub struct Layer {
 
 #[derive(Debug, Clone)]
 pub struct Shape {
+    pub bounds: Rect,
     pub layers: Vec<Layer>,
 }
 
 /// Reads the body of DefineShape 1 to 4, after the character id.
 pub fn read_shape(r: &mut Reader, version: u8) -> Result<Shape> {
-    r.rect()?;
+    let bounds = r.rect()?;
     if version >= 4 {
         r.rect()?;
         r.u8()?;
@@ -143,7 +144,7 @@ pub fn read_shape(r: &mut Reader, version: u8) -> Result<Shape> {
         }
     }
     layers.push(layer);
-    Ok(Shape { layers })
+    Ok(Shape { bounds, layers })
 }
 
 fn offset(point: Point, dx: i32, dy: i32) -> Point {

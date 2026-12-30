@@ -200,7 +200,7 @@ impl Machine for Chip8 {
         60.0
     }
 
-    fn run_frame(&mut self, input: Input) -> Result<()> {
+    fn run_frame(&mut self, input: &Input) -> Result<()> {
         for _ in 0..STEPS_PER_FRAME {
             self.step(input.keypad)?;
         }
@@ -221,7 +221,7 @@ mod tests {
     fn run(rom: &[u8], frames: usize) -> Chip8 {
         let mut chip = Chip8::new(rom).unwrap();
         for _ in 0..frames {
-            chip.run_frame(Input::default()).unwrap();
+            chip.run_frame(&Input::default()).unwrap();
         }
         chip
     }
@@ -246,9 +246,9 @@ mod tests {
     #[test]
     fn waits_for_press_and_release() {
         let mut chip = Chip8::new(&[0xF3, 0x0A, 0x12, 0x02]).unwrap();
-        chip.run_frame(Input { keypad: 1 << 7 }).unwrap();
+        chip.run_frame(&Input { keypad: 1 << 7, ..Input::default() }).unwrap();
         assert_eq!(chip.v[3], 0);
-        chip.run_frame(Input::default()).unwrap();
+        chip.run_frame(&Input::default()).unwrap();
         assert_eq!(chip.v[3], 7);
     }
 
@@ -258,7 +258,7 @@ mod tests {
         assert!(Chip8::new(&[0; 4000]).is_err());
         let endless_calls = [0x22, 0x00];
         let mut chip = Chip8::new(&endless_calls).unwrap();
-        assert!((0..3).any(|_| chip.run_frame(Input::default()).is_err()));
+        assert!((0..3).any(|_| chip.run_frame(&Input::default()).is_err()));
     }
 
     #[test]
@@ -273,7 +273,7 @@ mod tests {
                 .collect();
             let mut chip = Chip8::new(&rom).unwrap();
             for _ in 0..30 {
-                if chip.run_frame(Input { keypad: seed as u16 }).is_err() {
+                if chip.run_frame(&Input { keypad: seed as u16, ..Input::default() }).is_err() {
                     break;
                 }
             }

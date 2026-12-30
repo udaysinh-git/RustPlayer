@@ -67,12 +67,15 @@ pub struct Place {
     pub color: Option<ColorTransform>,
     /// Set when this object is a mask for the depths up to this one.
     pub clip_depth: Option<u16>,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Command {
     Place(Place),
     Remove(u16),
+    /// Names the frame it is in.
+    Label(String),
 }
 
 /// Display list changes for each frame.
@@ -88,12 +91,18 @@ pub enum Character {
 pub struct Script {
     /// Runs only once something it defines is used.
     pub lazy: bool,
+    /// Frame of the main timeline that contains it.
+    pub frame: usize,
     pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Movie {
     pub version: u8,
+    /// Unpacked size in bytes.
+    pub size: usize,
+    /// The file asks for ActionScript 3.
+    pub as3: bool,
     pub stage: Rect,
     pub frame_rate: f32,
     pub background: Color,
@@ -105,6 +114,8 @@ pub struct Movie {
     pub symbols: Vec<(u16, String)>,
     /// Tag codes we do not handle yet, with how often each appears.
     pub unsupported: BTreeMap<u16, usize>,
+    /// Main timeline frame being read.
+    frame: usize,
     /// Tags that were skipped because their contents were broken.
     pub damaged: usize,
 }
@@ -121,6 +132,8 @@ pub fn parse(file: &[u8]) -> Result<Movie> {
     r.u16()?; // Declared frame count. We count the real frames instead.
     let mut movie = Movie {
         version,
+        size: body.len() + 8,
+        as3: false,
         stage,
         frame_rate,
         background: [255; 4],
@@ -129,6 +142,7 @@ pub fn parse(file: &[u8]) -> Result<Movie> {
         scripts: Vec::new(),
         symbols: Vec::new(),
         unsupported: BTreeMap::new(),
+        frame: 0,
         damaged: 0,
     };
     movie.timeline = read_timeline(&mut r, &mut movie, false);
@@ -182,6 +196,9 @@ fn read_timeline(r: &mut Reader, movie: &mut Movie, in_sprite: bool) -> Timeline
         }
         if code == 1 {
             frames.push(std::mem::take(&mut commands));
+            if !in_sprite {
+                movie.frame += 1;
+            }
         } else if read_tag_body(code, body, movie, &mut commands, in_sprite).is_err() {
             movie.damaged += 1;
         }
@@ -241,6 +258,7 @@ fn read_tag_body(
                 matrix,
                 color,
                 clip_depth: None,
+                name: None,
             }));
         }
         26 | 70 => commands.push(Command::Place(read_place(r, code == 70)?)),
@@ -249,12 +267,13 @@ fn read_tag_body(
             commands.push(Command::Remove(r.u16()?));
         }
         28 => commands.push(Command::Remove(r.u16()?)),
+        43 => commands.push(Command::Label(r.string()?)),
         9 => movie.background = r.rgb()?,
-        72 => movie.scripts.push(Script { lazy: false, data: body.to_vec() }),
+        72 => movie.scripts.push(Script { lazy: false, frame: movie.frame, data: body.to_vec() }),
         82 => {
             let lazy = r.u32()? & 1 != 0;
             r.string()?;
-            movie.scripts.push(Script { lazy, data: r.rest().to_vec() });
+            movie.scripts.push(Script { lazy, frame: movie.frame, data: r.rest().to_vec() });
         }
         76 => {
             for _ in 0..r.u16()? {
@@ -263,7 +282,8 @@ fn read_tag_body(
             }
         }
         // Metadata, labels, debug info and names that do not affect drawing.
-        24 | 41 | 43 | 56 | 58 | 63 | 64 | 65 | 69 | 77 | 86 => {}
+        69 => movie.as3 = r.u8()? & 8 != 0,
+        24 | 41 | 56 | 58 | 63 | 64 | 65 | 77 | 86 => {}
         _ => *movie.unsupported.entry(code).or_default() += 1,
     }
     Ok(())
@@ -283,11 +303,9 @@ fn read_place(r: &mut Reader, version3: bool) -> Result<Place> {
     if has(4) {
         r.u16()?;
     }
-    if has(5) {
-        r.string()?;
-    }
+    let name = if has(5) { Some(r.string()?) } else { None };
     let clip_depth = if has(6) { Some(r.u16()?) } else { None };
-    Ok(Place { depth, is_move: has(0), character, matrix, color, clip_depth })
+    Ok(Place { depth, is_move: has(0), character, matrix, color, clip_depth, name })
 }
 
 pub fn tag_name(code: u16) -> &'static str {

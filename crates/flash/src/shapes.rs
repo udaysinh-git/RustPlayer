@@ -4,22 +4,26 @@ use std::collections::HashMap;
 
 use rp_swf::{Cap, ColorTransform, Edge, Fill, Gradient, Join, Layer, Matrix, Point, Shape, Spread};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Pixmap, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
+    PathBuilder, PathSegment, Pixmap, RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 
 /// Gradients are defined on a square reaching this far from its centre.
 const GRADIENT_EXTENT: f32 = 16384.0;
 
+#[derive(Default)]
 pub struct Drawing {
-    parts: Vec<Part>,
+    pub parts: Vec<Part>,
+    /// Size stated in the file. It can differ a little from what is drawn.
+    rect: Option<[f32; 4]>,
 }
 
-struct Part {
-    path: Path,
-    fill: Fill,
+#[derive(Clone)]
+pub struct Part {
+    pub path: Path,
+    pub fill: Fill,
     /// Set for outlines, `None` for filled areas.
-    stroke: Option<Stroke>,
+    pub stroke: Option<Stroke>,
 }
 
 impl Drawing {
@@ -29,25 +33,135 @@ impl Drawing {
             add_fills(layer, &mut parts);
             add_lines(layer, &mut parts);
         }
-        Self { parts }
+        let b = shape.bounds;
+        let rect = [b.x_min, b.y_min, b.x_max, b.y_max].map(|n| n as f32);
+        Self { parts, rect: Some(rect) }
     }
 
-    pub fn draw(&self, canvas: &mut Pixmap, view: Transform, color: ColorTransform) {
+    pub fn from_parts(parts: Vec<Part>) -> Self {
+        Self { parts, rect: None }
+    }
+
+    /// True if a point, in twips, is on something drawn.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.bounds().is_some_and(|b| x >= b[0] && y >= b[1] && x <= b[2] && y <= b[3])
+            && self.parts.iter().any(|p| p.contains(x, y))
+    }
+
+    /// Left, top, right and bottom in twips.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        if self.rect.is_some() {
+            return self.rect;
+        }
+        let mut all: Option<[f32; 4]> = None;
+        for part in &self.parts {
+            let b = part.path.bounds();
+            let edge = part.stroke.as_ref().map_or(0.0, |s| s.width / 2.0);
+            let new = [b.left() - edge, b.top() - edge, b.right() + edge, b.bottom() + edge];
+            all = Some(all.map_or(new, |old| merge(old, new)));
+        }
+        all
+    }
+
+    pub fn draw(
+        &self,
+        canvas: &mut Pixmap,
+        view: Transform,
+        color: ColorTransform,
+        mask: Option<&Mask>,
+    ) {
         let scale = (view.sx * view.sy - view.kx * view.ky).abs().sqrt();
         for part in &self.parts {
             let Some(shader) = shader(&part.fill, color) else { continue };
             let paint = Paint { shader, ..Paint::default() };
             match &part.stroke {
-                None => canvas.fill_path(&part.path, &paint, FillRule::EvenOdd, view, None),
+                None => canvas.fill_path(&part.path, &paint, FillRule::EvenOdd, view, mask),
                 Some(stroke) if scale > 0.0 => {
                     // Flash never draws a line thinner than one pixel.
                     let stroke = Stroke { width: stroke.width.max(1.0 / scale), ..stroke.clone() };
-                    canvas.stroke_path(&part.path, &paint, &stroke, view, None);
+                    canvas.stroke_path(&part.path, &paint, &stroke, view, mask);
                 }
                 Some(_) => {}
             }
         }
     }
+}
+
+impl Part {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let b = self.path.bounds();
+        let edge = self.stroke.as_ref().map_or(0.0, |s| (s.width / 2.0).max(10.0));
+        if x < b.left() - edge || x > b.right() + edge || y < b.top() - edge || y > b.bottom() + edge {
+            return false;
+        }
+        let mut inside = false;
+        let mut near = false;
+        self.each_line(|from, to| {
+            if (from.1 > y) != (to.1 > y)
+                && x < (to.0 - from.0) * (y - from.1) / (to.1 - from.1) + from.0
+            {
+                inside = !inside;
+            }
+            if edge > 0.0 {
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                let length = dx * dx + dy * dy;
+                let along = ((x - from.0) * dx + (y - from.1) * dy) / length.max(1e-6);
+                let t = along.clamp(0.0, 1.0);
+                near |= (from.0 + dx * t - x).hypot(from.1 + dy * t - y) <= edge;
+            }
+        });
+        if self.stroke.is_some() { near } else { inside }
+    }
+
+    /// Calls `line` for every edge, with curves cut into short lines.
+    fn each_line(&self, mut line: impl FnMut((f32, f32), (f32, f32))) {
+        const STEPS: usize = 8;
+        let (mut start, mut pen) = ((0.0, 0.0), (0.0, 0.0));
+        for segment in self.path.segments() {
+            match segment {
+                PathSegment::MoveTo(p) => {
+                    pen = (p.x, p.y);
+                    start = pen;
+                }
+                PathSegment::LineTo(p) => {
+                    line(pen, (p.x, p.y));
+                    pen = (p.x, p.y);
+                }
+                PathSegment::QuadTo(c, p) => {
+                    let from = pen;
+                    for step in 1..=STEPS {
+                        let t = step as f32 / STEPS as f32;
+                        let u = 1.0 - t;
+                        let at = |a: f32, b: f32, c: f32| u * u * a + 2.0 * u * t * b + t * t * c;
+                        let next = (at(from.0, c.x, p.x), at(from.1, c.y, p.y));
+                        line(pen, next);
+                        pen = next;
+                    }
+                }
+                PathSegment::CubicTo(c, d, p) => {
+                    let from = pen;
+                    for step in 1..=STEPS {
+                        let t = step as f32 / STEPS as f32;
+                        let u = 1.0 - t;
+                        let at = |a: f32, b: f32, c: f32, d: f32| {
+                            u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                        };
+                        let next = (at(from.0, c.x, d.x, p.x), at(from.1, c.y, d.y, p.y));
+                        line(pen, next);
+                        pen = next;
+                    }
+                }
+                PathSegment::Close => {
+                    line(pen, start);
+                    pen = start;
+                }
+            }
+        }
+    }
+}
+
+pub fn merge(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 pub fn transform(m: Matrix) -> Transform {
