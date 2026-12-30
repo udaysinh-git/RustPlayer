@@ -1,0 +1,5 @@
+/target
+*.pdb
+
+# Game files are copyrighted by their authors, keep them out of the repo
+*.swf
