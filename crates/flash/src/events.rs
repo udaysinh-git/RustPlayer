@@ -236,7 +236,7 @@ pub fn register(vm: &mut Vm) {
         })
         .method("willTrigger", |vm, this, args| {
             let kind = text_arg(vm, args, 0)?;
-            let path = path(vm, this);
+            let path = path(vm, this, this);
             Ok(path.iter().any(|v| listens(vm, v, &kind)).into())
         })
         .method("toString", rp_avm2::builtins::object_to_string)
@@ -455,9 +455,11 @@ fn listens(vm: &Vm, value: &Value, kind: &str) -> bool {
 }
 
 /// The target followed by its parents.
-fn path(vm: &mut Vm, target: &Value) -> Vec<Value> {
+/// The target and everything that contains it. `shown` is what the event says
+/// its target is, which differs for a dispatcher that works for another object.
+fn path(vm: &mut Vm, target: &Value, shown: &Value) -> Vec<Value> {
     let mut path = vec![target.clone()];
-    let mut current: Option<Id> = node_of(vm, target);
+    let mut current: Option<Id> = node_of(vm, shown);
     while let Some(id) = current {
         current = host(vm).node(id).parent;
         if let Some(parent) = current {
@@ -473,7 +475,11 @@ pub fn dispatch(vm: &mut Vm, target: &Value, event: &Value) -> Res<bool> {
     let kind = get(vm, &event, "type")?;
     let kind = vm.to_str(&kind)?;
     let bubbles = get(vm, &event, "bubbles")?.to_bool();
-    let path = path(vm, target);
+    let shown = target
+        .object()
+        .and_then(|o| vm.get(o).table.as_ref()?.get(&rp_avm2::builtins::key("\0target")).cloned())
+        .unwrap_or_else(|| target.clone());
+    let path = path(vm, target, &shown);
     // An event that nobody listens for stays as it was.
     let heard = path.iter().enumerate().any(|(index, object)| {
         let listeners = object.object().map(|o| vm.get(o).listeners.iter());
@@ -487,10 +493,6 @@ pub fn dispatch(vm: &mut Vm, target: &Value, event: &Value) -> Res<bool> {
     if !get(vm, &event, "target")?.is_nothing() {
         event = vm.call_property(&event, &PropName::public("clone"), &[])?;
     }
-    let shown = target
-        .object()
-        .and_then(|o| vm.get(o).table.as_ref()?.get(&rp_avm2::builtins::key("\0target")).cloned())
-        .unwrap_or_else(|| target.clone());
     set(vm, &event, "target", shown)?;
     for object in path.iter().skip(1).rev() {
         if !deliver(vm, object, &event, &kind, 1)? {

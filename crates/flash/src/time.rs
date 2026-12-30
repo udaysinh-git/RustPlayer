@@ -91,13 +91,12 @@ fn fire(vm: &mut Vm, timer: &Value) -> Res<()> {
     let repeat = get(vm, timer, "repeatCount")?;
     let repeat = vm.to_i32(&repeat)?;
     set(vm, timer, COUNT, Value::Int(count))?;
-    let last = repeat > 0 && count >= repeat;
-    if last {
-        stop(vm, timer);
-    }
     let event = events::make(vm, "TimerEvent", "timer", false, &[])?;
     events::dispatch(vm, timer, &event)?;
-    if last {
+    // A listener may have stopped or reset it.
+    let count = get(vm, timer, "currentCount")?;
+    if repeat > 0 && vm.to_i32(&count)? >= repeat && is_running(vm, timer) {
+        stop(vm, timer);
         let event = events::make(vm, "TimerEvent", "timerComplete", false, &[])?;
         events::dispatch(vm, timer, &event)?;
     }

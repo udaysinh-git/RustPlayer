@@ -1068,7 +1068,13 @@ fn all_scenes(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
 
 fn frame_number(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
-    Ok(host(vm).node(id).clip.as_ref().map_or(0, |c| (c.frame + 1).min(c.frames.commands.len())).into())
+    let Some(clip) = &host(vm).node(id).clip else { return Ok(Value::Int(0)) };
+    if clip.frames.commands.is_empty() {
+        return Ok(Value::Int(0));
+    }
+    // Counted from the start of the scene.
+    let scene = &clip.frames.scenes()[clip.frames.scene_at(clip.frame)];
+    Ok((clip.frame.saturating_sub(scene.first) + 1).into())
 }
 
 fn frame_count(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
