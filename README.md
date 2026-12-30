@@ -72,3 +72,7 @@ The player does not run in an operating system sandbox, and nobody has audited i
 | `crates/app` | Window, keyboard and command line |
 
 Window handling comes from [minifb](https://github.com/emoon/rust_minifb) and path drawing from [tiny-skia](https://github.com/linebender/tiny-skia). CI also draws sample files from the [Ruffle](https://github.com/ruffle-rs/ruffle) test suite for comparison with the original Flash Player. No Ruffle code is used here.
+
+## Licence
+
+[MIT](LICENSE)

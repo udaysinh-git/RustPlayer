@@ -2,6 +2,7 @@
 name = "rp-chip8"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
