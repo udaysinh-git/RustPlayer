@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::abc::{self, Abc, Namespaces, Trait, TraitKind};
+use crate::builtins::xml;
 use crate::value::{Key, Obj, Str, Table, Value};
 
 pub enum Throw {
@@ -74,8 +75,9 @@ impl PropName {
         Self::new(Rc::new([PUBLIC]), Key::from_text(&Str::new(name)))
     }
 
+    /// No namespaces at all stands for any namespace.
     pub fn is_public(&self) -> bool {
-        self.ns.contains(&PUBLIC)
+        self.ns.is_empty() || self.ns.contains(&PUBLIC)
     }
 
     pub fn text(&self) -> Str {
@@ -159,6 +161,7 @@ pub struct VTable {
 
 impl VTable {
     pub fn find(&self, ns: &[Ns], name: &str) -> Option<Prop> {
+        let ns = if ns.is_empty() { &[PUBLIC] } else { ns };
         self.props.get(name)?.iter().find(|(n, _)| ns.contains(n)).map(|(_, p)| *p)
     }
 }
@@ -217,6 +220,8 @@ pub enum Native {
     RegExp(Box<Regex>),
     /// Data owned by the player outside the script engine.
     Host(u32),
+    Xml(xml::Id),
+    XmlList(Box<xml::List>),
     /// Player data that refers to no script objects.
     Shared(Rc<dyn Any>),
 }
@@ -318,6 +323,7 @@ pub struct Vm {
     /// Domain of the script code being run.
     pub current_domain: usize,
     pub random: u64,
+    pub xml: xml::Arena,
     /// Backward jumps taken, to check the clock now and then.
     pub steps: u32,
     ns_ids: HashMap<(NsKind, Str), Ns>,
@@ -364,6 +370,7 @@ impl Vm {
             domain_memory: None,
             current_domain: 0,
             random: 0x9E37_79B9_7F4A_7C15,
+            xml: xml::Arena::default(),
             steps: 0,
             ns_ids: HashMap::new(),
             ns_names: Vec::new(),
@@ -621,6 +628,11 @@ impl Vm {
             }
         }
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
+        if xml::is_xml(self, target)
+            && let Some(value) = xml::get(self, target, name)
+        {
+            return Ok(value);
+        }
         match self.find(&vt, name) {
             Some(prop) => self.get_trait(target, &vt, prop, name),
             None => self.get_dynamic(target, &vt, name),
@@ -785,6 +797,9 @@ impl Vm {
 
     fn store(&mut self, target: &Value, name: &PropName, value: Value, init: bool) -> Res<()> {
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
+        if xml::is_xml(self, target) {
+            return xml::set(self, target, name, &value);
+        }
         match self.find(&vt, name) {
             Some(prop) => self.set_trait(target, &vt, prop, name, value, init),
             None => self.set_dynamic(target, &vt, name, value),
@@ -902,6 +917,9 @@ impl Vm {
 
     pub fn delete_property(&mut self, target: &Value, name: &PropName) -> Res<bool> {
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
+        if xml::is_xml(self, target) {
+            return xml::delete(self, target, name);
+        }
         if self.find(&vt, name).is_some() {
             return Ok(false);
         }
@@ -928,6 +946,9 @@ impl Vm {
 
     /// True if the object itself has the property, ignoring prototypes.
     pub fn has_own(&self, target: &Value, name: &PropName) -> bool {
+        if xml::is_xml(self, target) {
+            return xml::has(self, target, name);
+        }
         if self.has_trait(target, name) {
             return true;
         }
@@ -962,6 +983,12 @@ impl Vm {
             let mut all = vec![self.proxy_name(name)];
             all.extend_from_slice(args);
             return self.call_proxy(target, "callProperty", &all);
+        }
+        if prop.is_none() && xml::is_xml(self, target) {
+            return match self.find_dynamic(target, &name.key).filter(|f| self.is_callable(f)) {
+                Some(function) => self.call_value(&function, target, args),
+                None => xml::call_on_text(self, target, name, args),
+            };
         }
         let function = match prop {
             Some(prop) => self.get_trait(target, &vt, prop, name)?,
@@ -1118,7 +1145,8 @@ impl Vm {
         }
         chain.iter().rev().find_map(|d| {
             let found = self.domains[*d].names.get(text)?;
-            found.iter().find(|(ns, _)| name.ns.contains(ns)).map(|(_, d)| d.clone())
+            let wanted = |ns: &Ns| name.ns.contains(ns) || (name.ns.is_empty() && *ns == PUBLIC);
+            found.iter().find(|(ns, _)| wanted(ns)).map(|(_, d)| d.clone())
         })
     }
 
@@ -1176,6 +1204,7 @@ impl Vm {
         let mut names = Vec::new();
         for multiname in &abc.multinames {
             let ns: Option<Rc<[Ns]>> = match multiname.namespaces {
+                Namespaces::One(0) => Some(Rc::new([])),
                 Namespaces::One(index) => Some(Rc::new([*pool(&namespaces, index)?])),
                 Namespaces::Set(index) => {
                     let set = pool(&abc.namespace_sets, index)?;
@@ -1755,6 +1784,7 @@ impl Vm {
 struct Marker<'a> {
     vm: &'a Vm,
     marked: Vec<bool>,
+    xml: Vec<bool>,
     tables: HashSet<u32>,
     pending: Vec<Obj>,
 }
@@ -1811,6 +1841,11 @@ impl Marker<'_> {
                         (hooks.visit)(&*vm.host, *id, &mut |v| self.value(v));
                     }
                 }
+                Native::Xml(id) => vm.xml.mark(*id, &mut self.xml),
+                Native::XmlList(list) => {
+                    let target = list.target.as_ref().map(|t| &t.0);
+                    list.items.iter().chain(target).for_each(|i| vm.xml.mark(*i, &mut self.xml));
+                }
                 _ => {}
             }
         }
@@ -1822,13 +1857,14 @@ impl Vm {
     /// running, because values held by running scripts are not looked at.
     /// Returns false if there was too little to clean up.
     pub fn collect(&mut self, roots: &[Value]) -> bool {
-        let live = self.objects.len() - self.free.len();
+        let live = self.objects.len() - self.free.len() + self.xml.live();
         if self.depth > 0 || live < self.live_after_collect * 2 + 50_000 {
             return false;
         }
         let mut marker = Marker {
             vm: self,
             marked: vec![false; self.objects.len()],
+            xml: vec![false; self.xml.slots()],
             tables: HashSet::new(),
             pending: Vec::new(),
         };
@@ -1849,7 +1885,8 @@ impl Vm {
             unit.activations.borrow().values().for_each(|t| marker.table(t));
         }
         marker.run();
-        let marked = marker.marked;
+        let (marked, marked_xml) = (marker.marked, marker.xml);
+        self.xml.sweep(&marked_xml);
         let mut freed_hosts = Vec::new();
         for (index, object) in self.objects.iter_mut().enumerate() {
             if marked[index] {
@@ -1865,7 +1902,7 @@ impl Vm {
         if let Some(hooks) = self.hooks {
             freed_hosts.into_iter().for_each(|id| (hooks.free)(&mut *self.host, id));
         }
-        self.live_after_collect = self.objects.len() - self.free.len();
+        self.live_after_collect = self.objects.len() - self.free.len() + self.xml.live();
         true
     }
 }

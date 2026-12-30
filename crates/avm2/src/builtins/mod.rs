@@ -7,6 +7,7 @@ mod json;
 mod number;
 mod regexp;
 mod string;
+pub mod xml;
 
 use std::rc::Rc;
 
@@ -161,6 +162,7 @@ pub fn register(vm: &mut Vm) {
     date::register(vm);
     json::register(vm);
     bytes::register(vm);
+    xml::register(vm);
     register_errors(vm);
     vm.define("flash.utils", "Dictionary", "Object")
         .dynamic()
