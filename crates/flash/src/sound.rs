@@ -406,7 +406,8 @@ pub fn register(vm: &mut Vm) {
         .init(|vm, this, args| {
             let volume = number_arg(vm, args, 0, 1.0)?;
             set(vm, this, "volume", volume.into())?;
-            set_pan(vm, this, &[Value::Number(number_arg(vm, args, 1, 0.0)?)])
+            let pan = number_arg(vm, args, 1, 0.0)?;
+            set_pan(vm, this, &[Value::Number(pan)])
         })
         .accessor(
             "pan",
@@ -422,7 +423,8 @@ pub fn register(vm: &mut Vm) {
         .slot("bufferTime", Value::Number(1000.0), Kind::Number)
         .slot("checkPolicyFile", Value::Bool(false), Kind::Bool)
         .init(|vm, this, args| {
-            set(vm, this, "bufferTime", number_arg(vm, args, 0, 1000.0)?.into())?;
+            let time = number_arg(vm, args, 0, 1000.0)?;
+            set(vm, this, "bufferTime", time.into())?;
             set(vm, this, "checkPolicyFile", arg(args, 1).to_bool().into())
         })
         .build();
