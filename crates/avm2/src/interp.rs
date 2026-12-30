@@ -378,8 +378,9 @@ impl Vm {
     /// Finds the object on the scope chain that has a name.
     fn find_scope(&mut self, frame: &Frame, name: &PropName) -> Res<Option<Value>> {
         let saved = frame.func.scope.clone();
-        for (index, scope) in saved.iter().chain(&frame.scopes).enumerate().rev() {
-            let is_global = index == 0;
+        let count = saved.len() + frame.scopes.len();
+        for (index, scope) in saved.iter().chain(&frame.scopes).rev().enumerate() {
+            let is_global = index + 1 == count;
             let found = if scope.with || is_global {
                 self.has_property(&scope.value, name)?
             } else {

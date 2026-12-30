@@ -133,7 +133,8 @@ fn vector_init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     {
         vector.kind = kind;
     }
-    set_length(vm, this, &[Value::Uint(int_arg(vm, args, 0, 0)? as u32)])?;
+    let length = int_arg(vm, args, 0, 0)? as u32;
+    set_length(vm, this, &[Value::Uint(length)])?;
     set_fixed(vm, this, &[Value::Bool(arg(args, 1).to_bool())])
 }
 
