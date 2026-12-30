@@ -92,6 +92,7 @@ fn init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
         (source, "gimsx".chars().filter(|c| flags.contains(*c)).collect())
     };
     let pattern = if flags.contains('x') { strip_comments(&source) } else { source.to_string() };
+    let pattern = strip_notes(&pattern);
     // Python style groups are allowed in Flash.
     let pattern = pattern.replace("(?P<", "(?<");
     let options: String = flags.chars().filter(|c| "ims".contains(*c)).collect();
@@ -101,6 +102,16 @@ fn init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
             Native::RegExp(Box::new(Regex { source, flags, program, last_index: 0 }));
     }
     Ok(Value::Undefined)
+}
+
+/// Takes out `(?#...)`.
+fn strip_notes(source: &str) -> String {
+    let (mut out, mut rest) = (String::new(), source);
+    while let Some(at) = rest.find("(?#") {
+        out.push_str(&rest[..at]);
+        rest = rest[at..].split_once(')').map_or("", |(_, after)| after);
+    }
+    out + rest
 }
 
 /// The `x` flag ignores spaces and `#` comments in the pattern.
@@ -115,7 +126,7 @@ fn strip_comments(source: &str) -> String {
             }
             '[' => in_set = true,
             ']' => in_set = false,
-            '#' if !in_set => {
+            '#' if !in_set && !out.ends_with("(?") => {
                 chars.by_ref().find(|c| *c == '\n');
                 continue;
             }

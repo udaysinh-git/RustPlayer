@@ -27,8 +27,8 @@ pub const PUBLIC: Ns = Ns(0);
 pub const AS3: Ns = Ns(1);
 pub const PROXY: Ns = Ns(2);
 
-const AS3_URI: &str = "http://adobe.com/AS3/2006/builtin";
-const PROXY_URI: &str = "http://www.adobe.com/2006/actionscript/flash/proxy";
+pub const AS3_URI: &str = "http://adobe.com/AS3/2006/builtin";
+pub const PROXY_URI: &str = "http://www.adobe.com/2006/actionscript/flash/proxy";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NsKind {
@@ -345,6 +345,8 @@ pub struct Vm {
     builtin_global: Option<Obj>,
     domains: Vec<Domain>,
     vectors: Vec<(Kind, ClassId)>,
+    /// Classes that name an interface which does not exist yet.
+    late_interfaces: Vec<(ClassId, PropName)>,
     native_classes: HashMap<String, ClassId>,
 }
 
@@ -391,6 +393,7 @@ impl Vm {
             builtin_global: None,
             domains: vec![Domain::default()],
             vectors: Vec::new(),
+            late_interfaces: Vec::new(),
             native_classes: HashMap::new(),
         };
         vm.namespace(NsKind::Public, &Str::new(""));
@@ -574,6 +577,12 @@ impl Vm {
         while let Some(id) = current {
             let info = self.class(id);
             if id == target || info.interfaces.contains(&target) {
+                return true;
+            }
+            // Every vector of objects counts as a `Vector.<*>`.
+            if let (Some(own), Some(Kind::Any)) = (info.element, self.class(target).element)
+                && !matches!(own, Kind::Int | Kind::Uint | Kind::Number)
+            {
                 return true;
             }
             current = info.base;
@@ -1529,6 +1538,8 @@ impl Vm {
             {
                 interfaces.push(id);
                 interfaces.extend_from_slice(&self.class(id).interfaces.clone());
+            } else {
+                self.late_interfaces.push((ClassId(self.classes.len() as u32), fixed));
             }
         }
         let id = ClassId(self.classes.len() as u32);
@@ -1572,6 +1583,11 @@ impl Vm {
         };
         let inherited_protected = parent.and_then(|p| p.protected);
         self.classes.push(class);
+        if info.is_interface()
+            && let Some(name) = pool(&unit.names, info.name)?.fixed.clone()
+        {
+            self.connect_interface(id, &name);
+        }
 
         let mut parent_table = match parent_table {
             Some(table) => VTable {
@@ -1637,6 +1653,27 @@ impl Vm {
         };
         self.call(&Rc::new(init), &Value::Object(object), &[])?;
         Ok(Value::Object(object))
+    }
+
+    /// Classes can be created before the interfaces they name. Once one of
+    /// those exists, add it to every class that was waiting for it.
+    fn connect_interface(&mut self, id: ClassId, name: &PropName) {
+        let mut added = vec![id];
+        added.extend_from_slice(&self.class(id).interfaces.clone());
+        let is_it = |wanted: &PropName| {
+            wanted.key == name.key && wanted.ns.iter().any(|ns| name.ns.contains(ns))
+        };
+        let (found, rest) = std::mem::take(&mut self.late_interfaces)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, wanted)| is_it(wanted));
+        self.late_interfaces = rest;
+        for (waiting, _) in found {
+            for (index, class) in self.classes.iter_mut().enumerate() {
+                if index == waiting.0 as usize || class.interfaces.contains(&waiting) {
+                    class.interfaces.extend_from_slice(&added);
+                }
+            }
+        }
     }
 
     /// `Vector.<T>` for a given element type.
@@ -1972,6 +2009,7 @@ pub struct Builder<'a> {
     construct: Option<NativeFn>,
     is_final: bool,
     is_interface: bool,
+    interfaces: Vec<ClassId>,
 }
 
 impl Vm {
@@ -2012,11 +2050,16 @@ impl Vm {
             construct: None,
             is_final: false,
             is_interface: false,
+            interfaces: Vec::new(),
         }
     }
 
     /// Makes all native classes and functions visible to scripts.
-    pub fn publish(&mut self, functions: &[(&str, &str, NativeFn)], constants: &[(&str, Value)]) {
+    pub fn publish(
+        &mut self,
+        functions: &[(&str, &str, NativeFn)],
+        constants: &[(&str, &str, Value)],
+    ) {
         let mut entries: Vec<(Str, Str, Value)> = Vec::new();
         for class in self.native_classes.values() {
             let class = self.class(*class);
@@ -2026,8 +2069,8 @@ impl Vm {
             let function = self.native_function(name, *code);
             entries.push((Str::new(package), Str::new(name), function));
         }
-        for (name, value) in constants {
-            entries.push((Str::new(""), Str::new(name), value.clone()));
+        for (package, name, value) in constants {
+            entries.push((Str::new(package), Str::new(name), value.clone()));
         }
         let mut vt = VTable {
             id: self.table_id(),
@@ -2101,6 +2144,10 @@ impl Builder<'_> {
     }
     pub fn is_final(mut self) -> Self {
         self.is_final = true;
+        self
+    }
+    pub fn implements(mut self, names: &[&str]) -> Self {
+        self.interfaces.extend(names.iter().map(|n| self.vm.native_class(n)));
         self
     }
     pub fn interface(mut self) -> Self {
@@ -2262,7 +2309,7 @@ impl Builder<'_> {
             alloc: self.alloc.or(inherited).unwrap_or(|| Native::None),
             call: self.call,
             construct: self.construct,
-            interfaces: Vec::new(),
+            interfaces: self.interfaces,
             is_interface: self.is_interface,
             is_final: self.is_final,
             protected: None,

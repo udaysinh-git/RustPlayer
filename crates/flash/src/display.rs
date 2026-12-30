@@ -4,7 +4,7 @@ use rp_avm2::builtins::{arg, int_arg, nothing, number_arg, object_to_string, tex
 use rp_avm2::{Kind as Type, Native, NativeFn, Res, Str, Value, Vm};
 
 use crate::geom::{self, concat, invert, make, read_color, read_matrix, write_color, write_matrix};
-use crate::stage::{self, Id, Node, Pose, host, node_of};
+use crate::stage::{self, Id, Node, Pose, host, node_of, set_playing};
 
 /// Pixels to whole twips.
 fn to_twips(n: f64) -> f32 {
@@ -918,15 +918,15 @@ fn register_container(vm: &mut Vm) {
 
 // ----- Movie clips -----
 
-/// Frame number, counted from 0, for a frame number or label.
-fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<usize> {
+/// Frame number, counted from 1, for a frame number or label.
+fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<i64> {
     let number = match value {
         Value::Str(text) => {
             let clip = host(vm).node(id).clip.as_ref();
             let labels = clip.map(|c| c.frames.clone());
             let label = labels.iter().flat_map(|f| &f.labels).find(|(_, l)| l == text);
             if let Some((frame, _)) = label {
-                return Ok(*frame);
+                return Ok(*frame as i64 + 1);
             }
             let number = rp_avm2::value::parse_number(text);
             if number.is_nan() || text.is_empty() {
@@ -938,7 +938,7 @@ fn find_frame(vm: &mut Vm, id: Id, value: &Value) -> Res<usize> {
         }
         _ => vm.to_number(value)?,
     };
-    Ok((number as i64 - 1).max(0) as usize)
+    Ok(number as i64)
 }
 
 fn go(vm: &mut Vm, this: &Value, args: &[Value], play: bool) -> Res<Value> {
@@ -948,27 +948,19 @@ fn go(vm: &mut Vm, this: &Value, args: &[Value], play: bool) -> Res<Value> {
         return Err(vm.error("ArgumentError", 1063, message));
     }
     let frame = find_frame(vm, id, &args[0])?;
-    set_playing(vm, id, play);
-    stage::goto(vm, id, frame)?;
+    if frame == 0 && stage::is_running(vm, id) {
+        return Ok(Value::Undefined);
+    }
+    stage::goto(vm, id, (frame - 1).max(0) as usize, play)?;
     Ok(Value::Undefined)
-}
-
-fn set_playing(vm: &mut Vm, id: Id, playing: bool) {
-    if let Some(clip) = &mut host(vm).node_mut(id).clip {
-        clip.playing = playing;
-    }
-    if !playing {
-        crate::sound::stop_stream(vm, id);
-    }
 }
 
 fn step(vm: &mut Vm, this: &Value, by: i64) -> Res<Value> {
     let id = this_id(vm, this)?;
-    set_playing(vm, id, false);
     let Some(clip) = &host(vm).node(id).clip else { return Ok(Value::Undefined) };
     let frame = clip.frame as i64 + by;
     if frame >= 0 && (frame as usize) < clip.frames.len() {
-        stage::goto(vm, id, frame as usize)?;
+        stage::goto(vm, id, frame as usize, false)?;
     }
     Ok(Value::Undefined)
 }
@@ -1009,7 +1001,7 @@ fn labels(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
 
 fn frame_number(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
-    Ok(host(vm).node(id).clip.as_ref().map_or(0, |c| c.frame + 1).into())
+    Ok(host(vm).node(id).clip.as_ref().map_or(0, |c| (c.frame + 1).min(c.frames.commands.len())).into())
 }
 
 fn frame_count(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
@@ -1045,7 +1037,7 @@ fn register_clip(vm: &mut Vm) {
         .getter("isPlaying", |vm, this, _| {
             let id = this_id(vm, this)?;
             let clip = host(vm).node(id).clip.as_ref();
-            Ok(clip.is_some_and(|c| c.playing && c.frames.len() > 1).into())
+            Ok(clip.is_some_and(|c| c.play_flag && c.frames.len() > 1).into())
         })
         .getter("currentLabel", |vm, this, _| {
             let id = this_id(vm, this)?;
@@ -1073,6 +1065,9 @@ fn register_clip(vm: &mut Vm) {
         .method("stop", |vm, this, _| {
             let id = this_id(vm, this)?;
             set_playing(vm, id, false);
+            if let Some(clip) = &mut host(vm).node_mut(id).clip {
+                clip.play_flag = false;
+            }
             Ok(Value::Undefined)
         })
         .method("gotoAndPlay", |vm, t, a| go(vm, t, a, true))

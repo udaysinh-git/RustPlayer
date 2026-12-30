@@ -90,6 +90,8 @@ pub fn register(vm: &mut Vm) {
         .define("", "Function", "Object")
         .dynamic()
         .getter("length", function_length)
+        .method_in(AS3, "call", function_call)
+        .method_in(AS3, "apply", function_apply)
         .build();
     let class_table = vm.class(vm.core.class).instance.clone();
     let class_prototype = vm.class(vm.core.class).prototype;
@@ -135,8 +137,8 @@ pub fn register(vm: &mut Vm) {
         .define("", "Boolean", "Object")
         .construct(to_boolean)
         .call(to_boolean)
-        .proto("toString", primitive_to_string)
-        .proto("valueOf", value_of)
+        .method("toString", primitive_to_string)
+        .method("valueOf", value_of)
         .build();
     vm.core.namespace = vm
         .define("", "Namespace", "Object")
@@ -205,11 +207,17 @@ pub const FUNCTIONS: &[Function] = &[
     ("avmplus", "getQualifiedClassName", qualified_class_name),
 ];
 
-pub fn constants() -> [(&'static str, Value); 3] {
+pub fn constants(vm: &mut Vm) -> [(&'static str, &'static str, Value); 5] {
+    let mut namespace = |uri: &str| {
+        let native = Native::Namespace(None, Str::new(uri));
+        Value::Object(vm.alloc_with(vm.core.namespace, native))
+    };
     [
-        ("NaN", Value::Number(f64::NAN)),
-        ("Infinity", Value::Number(f64::INFINITY)),
-        ("undefined", Value::Undefined),
+        ("", "NaN", Value::Number(f64::NAN)),
+        ("", "Infinity", Value::Number(f64::INFINITY)),
+        ("", "undefined", Value::Undefined),
+        ("", "AS3", namespace(crate::vm::AS3_URI)),
+        ("flash.utils", "flash_proxy", namespace(crate::vm::PROXY_URI)),
     ]
 }
 

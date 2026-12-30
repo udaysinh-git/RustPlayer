@@ -14,6 +14,7 @@ pub fn register(vm: &mut Vm) {
         vm.define("flash.utils", name, "Object").interface().build();
     }
     vm.define("flash.utils", "ByteArray", "Object")
+        .implements(&["IDataInput", "IDataOutput"])
         .dynamic()
         .alloc(|| Native::Bytes(Box::default()))
         .init(|vm, this, _| {

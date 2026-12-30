@@ -75,7 +75,8 @@ impl Flash {
         time::register(&mut vm);
         system::register(&mut vm);
         let functions = [builtins::FUNCTIONS, time::FUNCTIONS, system::FUNCTIONS].concat();
-        vm.publish(&functions, &builtins::constants());
+        let constants = builtins::constants(&mut vm);
+        vm.publish(&functions, &constants);
         display::start(&mut vm);
         vm.deadline = Some(Instant::now() + TIME_LIMIT);
 

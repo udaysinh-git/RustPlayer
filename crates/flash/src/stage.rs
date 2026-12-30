@@ -311,6 +311,9 @@ pub struct Clip {
     pub frames: Rc<Frames>,
     pub frame: usize,
     pub playing: bool,
+    /// What scripts see as `isPlaying`. Only `stop` turns it off, so it stays on
+    /// after `gotoAndStop`.
+    pub play_flag: bool,
     pub scripts: HashMap<usize, Value>,
     /// The script of this frame has not run yet.
     pub queued: bool,
@@ -318,7 +321,7 @@ pub struct Clip {
     settled: bool,
     running: bool,
     /// Requested by a script of this clip that is still running.
-    goto: Option<usize>,
+    goto: Option<(usize, bool)>,
 }
 
 impl Clip {
@@ -327,6 +330,7 @@ impl Clip {
             frames,
             frame: 0,
             playing: true,
+            play_flag: false,
             scripts: HashMap::new(),
             queued: true,
             settled: false,
@@ -1259,6 +1263,16 @@ fn run_place(vm: &mut Vm, id: Id, place: &Place, frame: usize) {
                 dress(host(vm), child, &place);
                 return;
             }
+            // A shape can turn into another shape and stay the same object.
+            if let Some(character) = place.character
+                && can_reshape(host(vm), child, character)
+            {
+                reshape(host(vm), child, character);
+                place.character = None;
+                run_place(vm, id, &place, frame);
+                return;
+            }
+            let node = host(vm).node(child);
             place.matrix = place.matrix.or(Some(node.matrix));
             place.color = place.color.or(Some(node.color));
             place.clip_depth = place.clip_depth.or(node.clip_depth);
@@ -1271,6 +1285,20 @@ fn run_place(vm: &mut Vm, id: Id, place: &Place, frame: usize) {
         _ => {}
     }
     put(vm, id, &place, frame);
+}
+
+fn can_reshape(player: &Player, id: Id, character: u16) -> bool {
+    player.node(id).kind == Kind::Shape && is_shape(&player.library(id), character)
+}
+
+fn is_shape(library: &Library, character: u16) -> bool {
+    matches!(library.characters.get(&character), Some(Item::Other(Character::Shape(_))))
+}
+
+fn reshape(player: &mut Player, id: Id, character: u16) {
+    let shape = player.library(id).drawing(character, 0);
+    let node = player.node_mut(id);
+    (node.character, node.shape) = (character, shape);
 }
 
 /// Applies the less common settings of a timeline to an object.
@@ -1328,6 +1356,7 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
     clip.queued = true;
     let frames = clip.frames.clone();
     sound::stop_stream(vm, id);
+    let library = host(vm).library(id);
     let mut state: HashMap<u16, (Place, usize)> = HashMap::new();
     for (frame, commands) in frames.commands.iter().enumerate().take(target + 1) {
         for command in commands {
@@ -1339,8 +1368,12 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
                 Command::Place(place) => match (place.is_move, state.get_mut(&place.depth)) {
                     (true, Some((old, placed))) => {
                         if place.character.is_some_and(|c| Some(c) != old.character) {
+                            let shape =
+                                |c: Option<u16>| c.is_some_and(|c| is_shape(&library, c));
+                            if !shape(old.character) || !shape(place.character) {
+                                *placed = frame;
+                            }
                             old.character = place.character;
-                            *placed = frame;
                         }
                         old.matrix = place.matrix.or(old.matrix);
                         old.color = place.color.or(old.color);
@@ -1370,14 +1403,20 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
         if !player.has(child) || player.node(child).depth == 0 {
             continue;
         }
-        let node = player.node_mut(child);
-        let same = state.get(&node.depth).is_some_and(|(place, placed)| {
-            *placed == node.placed && place.character == Some(node.character)
-        });
-        if !same {
-            remove_placed(vm, child);
-            continue;
+        let node = player.node(child);
+        let wanted = state.get(&node.depth).filter(|(_, placed)| *placed == node.placed);
+        let wanted = wanted.and_then(|(place, _)| place.character);
+        match wanted {
+            Some(character) if character == node.character => {}
+            Some(character) if can_reshape(player, child, character) => {
+                reshape(player, child, character);
+            }
+            _ => {
+                remove_placed(vm, child);
+                continue;
+            }
         }
+        let node = player.node_mut(child);
         if let Some((place, _)) = state.remove(&node.depth) {
             if !node.scripted {
                 node.matrix = place.matrix.unwrap_or_default();
@@ -1394,14 +1433,31 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
     }
 }
 
+/// Whether a script of this clip is running, which delays its jumps.
+pub fn is_running(vm: &mut Vm, id: Id) -> bool {
+    host(vm).node(id).clip.as_ref().is_some_and(|c| c.running)
+}
+
+pub fn set_playing(vm: &mut Vm, id: Id, playing: bool) {
+    if let Some(clip) = &mut host(vm).node_mut(id).clip {
+        clip.playing = playing;
+        clip.play_flag |= playing;
+    }
+    if !playing {
+        sound::stop_stream(vm, id);
+    }
+}
+
 /// A script asks a clip to go to a frame.
-pub fn goto(vm: &mut Vm, id: Id, frame: usize) -> Res<()> {
+pub fn goto(vm: &mut Vm, id: Id, frame: usize, play: bool) -> Res<()> {
     let Some(clip) = &mut host(vm).node_mut(id).clip else { return Ok(()) };
     let frame = frame.min(clip.frames.len() - 1);
     if clip.running {
-        clip.goto = Some(frame);
+        clip.goto = Some((frame, play));
         return Ok(());
     }
+    set_playing(vm, id, play);
+    let Some(clip) = &host(vm).node(id).clip else { return Ok(()) };
     if frame == clip.frame {
         return Ok(());
     }
@@ -1436,6 +1492,16 @@ fn enter(vm: &mut Vm, id: Id) {
         seek(vm, id, 0);
         return;
     }
+    // Objects that go away still see the old frame number.
+    let frames = clip.frames.clone();
+    for command in frames.commands.get(next).into_iter().flatten() {
+        if let Command::Remove(depth) = command
+            && let Some(child) = child_at(host(vm), id, *depth)
+        {
+            remove_placed(vm, child);
+        }
+    }
+    let Some(clip) = &mut host(vm).node_mut(id).clip else { return };
     clip.frame = next;
     clip.queued = true;
     if is_root(host(vm), id) {
@@ -1466,8 +1532,8 @@ fn run_frame_scripts(vm: &mut Vm, id: Id) -> Res<()> {
             }
             if let Some(clip) = &mut host(vm).node_mut(id).clip {
                 clip.running = false;
-                if let Some(frame) = clip.goto.take() {
-                    goto(vm, id, frame)?;
+                if let Some((frame, play)) = clip.goto.take() {
+                    goto(vm, id, frame, play)?;
                 }
             }
         }
