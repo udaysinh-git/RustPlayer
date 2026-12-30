@@ -2,13 +2,13 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
 
 use crate::abc::{self, Abc, Namespaces, Trait, TraitKind};
 use crate::builtins::xml;
-use crate::value::{Key, Obj, Str, Table, Value};
+use crate::value::{HashMap, Key, Obj, Str, Table, Value};
 
 pub enum Throw {
     /// A script error that scripts can catch.
@@ -347,6 +347,9 @@ pub struct Vm {
     vectors: Vec<(Kind, ClassId)>,
     /// Classes that name an interface which does not exist yet.
     late_interfaces: Vec<(ClassId, PropName)>,
+    /// Empty lists that keep their memory, for the locals and stacks of calls.
+    pub spare_values: Vec<Vec<Value>>,
+    pub spare_scopes: Vec<Vec<Scope>>,
     native_classes: HashMap<String, ClassId>,
 }
 
@@ -381,7 +384,7 @@ impl Vm {
             xml: xml::Arena::default(),
             aliases: Vec::new(),
             steps: 0,
-            ns_ids: HashMap::new(),
+            ns_ids: HashMap::default(),
             ns_names: Vec::new(),
             next_private: 0,
             next_table: 1,
@@ -394,7 +397,9 @@ impl Vm {
             domains: vec![Domain::default()],
             vectors: Vec::new(),
             late_interfaces: Vec::new(),
-            native_classes: HashMap::new(),
+            spare_values: Vec::new(),
+            spare_scopes: Vec::new(),
+            native_classes: HashMap::default(),
         };
         vm.namespace(NsKind::Public, &Str::new(""));
         vm.namespace(NsKind::Public, &Str::new(AS3_URI));
@@ -1149,7 +1154,7 @@ impl Vm {
     // ----- Definitions -----
 
     pub fn new_domain(&mut self, parent: usize) -> usize {
-        self.domains.push(Domain { parent: Some(parent), names: HashMap::new() });
+        self.domains.push(Domain { parent: Some(parent), names: HashMap::default() });
         self.domains.len() - 1
     }
 
@@ -1484,7 +1489,7 @@ impl Vm {
                 let empty = VTable {
                     id: 0,
                     class: self.core.object,
-                    props: HashMap::new(),
+                    props: HashMap::default(),
                     methods: Vec::new(),
                     slots: Vec::new(),
                     dynamic: false,
@@ -1610,7 +1615,7 @@ impl Vm {
             None => VTable {
                 id: 0,
                 class: id,
-                props: HashMap::new(),
+                props: HashMap::default(),
                 methods: Vec::new(),
                 slots: Vec::new(),
                 dynamic: false,
@@ -2084,7 +2089,7 @@ impl Vm {
         let mut vt = VTable {
             id: self.table_id(),
             class: self.core.global,
-            props: HashMap::new(),
+            props: HashMap::default(),
             methods: Vec::new(),
             slots: Vec::new(),
             dynamic: true,

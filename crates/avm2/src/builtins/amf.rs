@@ -1,11 +1,10 @@
 //! AMF, the format Flash uses to turn objects into bytes: `writeObject`,
 //! `readObject` and saved games. Version 3 and the older version 0.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::{arg, key, text_arg, xml};
-use crate::value::{Key, Obj, Str, Value};
+use crate::value::{HashMap, Key, Obj, Str, Value};
 use crate::vm::{Bytes, ClassId, Kind, NONE, Native, PUBLIC, Prop, PropName, Res, Throw, Vm};
 
 /// Deepest nesting that is read or written.
