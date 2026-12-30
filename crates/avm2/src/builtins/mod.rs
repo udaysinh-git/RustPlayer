@@ -1,8 +1,10 @@
 //! Classes and functions of the core language.
 
+pub mod amf;
 pub mod array;
 pub mod bytes;
 mod date;
+mod describe;
 mod json;
 mod number;
 mod regexp;
@@ -181,6 +183,10 @@ pub type Function = (&'static str, &'static str, crate::vm::NativeFn);
 
 /// Global functions, to be published together with those of the player.
 pub const FUNCTIONS: &[Function] = &[
+    ("flash.utils", "describeType", describe::describe_type),
+    ("flash.net", "registerClassAlias", amf::register_alias),
+    ("flash.net", "getClassByAlias", amf::class_by_alias),
+    ("", "isXMLName", xml::is_xml_name),
     ("", "trace", trace),
     ("", "parseInt", number::parse_int),
     ("", "parseFloat", number::parse_float),

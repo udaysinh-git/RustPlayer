@@ -42,6 +42,11 @@ pub struct Flash {
 
 impl Flash {
     pub fn new(movie: Movie) -> Result<Self> {
+        Self::with_saves(movie, loader::Saves::new())
+    }
+
+    /// Starts a game that finds what it saved before.
+    pub fn with_saves(movie: Movie, saves: loader::Saves) -> Result<Self> {
         let size = movie.stage;
         let pixels = |min: i32, max: i32| (max as f32 - min as f32) / TWIPS;
         let width = pixels(size.x_min, size.x_max).ceil() as usize;
@@ -57,6 +62,7 @@ impl Flash {
         vm.host =
             Box::new(Player::new(width as f64, height as f64, rate as f64, movie.background));
         vm.hooks = Some(stage::HOOKS);
+        host(&mut vm).saves = saves;
         events::register(&mut vm);
         geom::register(&mut vm);
         graphics::register(&mut vm);
@@ -168,6 +174,20 @@ impl Machine for Flash {
 
     fn framebuffer(&self) -> &[u32] {
         &self.pixels
+    }
+
+    fn saves(&mut self, closing: bool) -> Vec<(String, Vec<u8>)> {
+        if closing {
+            self.vm.deadline = Some(Instant::now() + TIME_LIMIT);
+            if let Err(error) = loader::save_all(&mut self.vm) {
+                let error = self.vm.describe(error);
+                host(&mut self.vm).errors.push(error);
+            }
+        }
+        let player = host(&mut self.vm);
+        let names = std::mem::take(&mut player.unsaved);
+        let file = |name: String| player.saves.get(&name).cloned().map(|file| (name, file));
+        names.into_iter().filter_map(file).collect()
     }
 
     fn audio(&mut self) -> Vec<f32> {

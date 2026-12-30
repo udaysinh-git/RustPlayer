@@ -10,7 +10,6 @@ use crate::stage::host;
 pub const FUNCTIONS: &[Function] = &[
     ("flash.net", "navigateToURL", open_link),
     ("flash.net", "sendToURL", nothing),
-    ("flash.net", "registerClassAlias", nothing),
     ("flash.system", "fscommand", nothing),
 ];
 

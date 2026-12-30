@@ -60,6 +60,11 @@ pub trait Machine {
     fn audio(&mut self) -> Vec<f32> {
         Vec::new()
     }
+    /// Saved games that changed since the last call, by name. `closing` asks
+    /// for everything, because the game is about to end.
+    fn saves(&mut self, _closing: bool) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
     /// Lines the game printed since the last call, for developers.
     fn messages(&mut self) -> Vec<String> {
         Vec::new()

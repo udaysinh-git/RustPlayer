@@ -237,6 +237,8 @@ pub struct Bytes {
     pub data: Vec<u8>,
     pub pos: usize,
     pub little_endian: bool,
+    /// Objects are written in the older format, AMF 0.
+    pub old_objects: bool,
 }
 
 pub struct Regex {
@@ -265,6 +267,8 @@ pub struct Class {
     pub protected: Option<Ns>,
     /// Type argument of a `Vector.<T>` class.
     pub element: Option<Kind>,
+    /// Where a class from a script was defined.
+    pub source: Option<(Rc<Unit>, u32)>,
 }
 
 /// One loaded ABC file.
@@ -324,6 +328,8 @@ pub struct Vm {
     pub current_domain: usize,
     pub random: u64,
     pub xml: xml::Arena,
+    /// Names given to classes for saving them.
+    pub aliases: Vec<(Str, ClassId)>,
     /// Backward jumps taken, to check the clock now and then.
     pub steps: u32,
     ns_ids: HashMap<(NsKind, Str), Ns>,
@@ -371,6 +377,7 @@ impl Vm {
             current_domain: 0,
             random: 0x9E37_79B9_7F4A_7C15,
             xml: xml::Arena::default(),
+            aliases: Vec::new(),
             steps: 0,
             ns_ids: HashMap::new(),
             ns_names: Vec::new(),
@@ -1561,6 +1568,7 @@ impl Vm {
             is_final: info.is_final(),
             protected,
             element: None,
+            source: Some((unit.clone(), index)),
         };
         let inherited_protected = parent.and_then(|p| p.protected);
         self.classes.push(class);
@@ -1675,6 +1683,7 @@ impl Vm {
             is_final: true,
             protected: None,
             element: Some(kind),
+            source: None,
         });
         self.vectors.push((kind, id));
         id
@@ -2258,6 +2267,7 @@ impl Builder<'_> {
             is_final: self.is_final,
             protected: None,
             element: None,
+            source: None,
         });
         vm.native_classes.insert(name.to_string(), id);
         if vm.native_classes.contains_key("Function") {

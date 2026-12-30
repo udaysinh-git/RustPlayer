@@ -16,7 +16,7 @@ use crate::face::Face;
 use crate::field::TextBox;
 use crate::geom::{apply_bounds, concat, invert};
 use crate::graphics::Canvas;
-use crate::loader::Load;
+use crate::loader::{Load, Saves};
 use crate::shapes::{Drawing, Paint, Part, merge, transform};
 use crate::sound::{self, Mixer, Track};
 use crate::time::Timer;
@@ -382,6 +382,9 @@ pub struct Player {
     pub invalidated: bool,
     /// Objects the player itself needs, by name.
     pub kept: HashMap<&'static str, Value>,
+    pub saves: Saves,
+    /// Names of saves the app has not stored yet.
+    pub unsaved: Vec<String>,
     instances: u32,
     loaded: bool,
 }
@@ -426,6 +429,8 @@ impl Player {
             errors: Vec::new(),
             invalidated: false,
             kept: HashMap::new(),
+            saves: Saves::new(),
+            unsaved: Vec::new(),
             instances: 0,
             loaded: false,
         };

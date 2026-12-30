@@ -1,5 +1,6 @@
 mod audio;
 mod keys;
+mod saves;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -95,20 +96,22 @@ fn read(path: &str) -> Result<Vec<u8>> {
     Ok(std::fs::read(path)?)
 }
 
-fn load(path: &str) -> Result<Box<dyn Machine>> {
-    let data = read(path)?;
-    if rp_swf::is_swf(&data) {
-        return Ok(Box::new(rp_flash::Flash::new(rp_swf::parse(&data)?)?));
+fn load(data: &[u8], path: &str, saves: BTreeMap<String, Vec<u8>>) -> Result<Box<dyn Machine>> {
+    if rp_swf::is_swf(data) {
+        let movie = rp_swf::parse(data)?;
+        return Ok(Box::new(rp_flash::Flash::with_saves(movie, saves)?));
     }
     let extension = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     match extension.to_ascii_lowercase().as_str() {
-        "ch8" => Ok(Box::new(rp_chip8::Chip8::new(&data)?)),
+        "ch8" => Ok(Box::new(rp_chip8::Chip8::new(data)?)),
         _ => Err("this type of game is not supported".into()),
     }
 }
 
 fn play(path: &str) -> Result<()> {
-    let mut machine = load(path)?;
+    let data = read(path)?;
+    let folder = saves::Folder::new(path, &data);
+    let mut machine = load(&data, path, folder.read())?;
     let (width, height) = machine.size();
     let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
     let options = WindowOptions {
@@ -141,6 +144,7 @@ fn play(path: &str) -> Result<()> {
             for line in machine.messages() {
                 println!("{line}");
             }
+            folder.write(machine.saves(false));
             window.update_with_buffer(machine.framebuffer(), width, height)?;
             // Keep a steady pace, but do not rush to catch up after a stall.
             next = (next + Duration::from_secs_f64(1.0 / machine.frame_rate())).max(now);
@@ -150,6 +154,7 @@ fn play(path: &str) -> Result<()> {
             window.update();
         }
     }
+    folder.write(machine.saves(true));
     Ok(())
 }
 
@@ -180,7 +185,7 @@ fn read_input(window: &Window, input: &mut Input) {
 }
 
 fn shot(path: &str, out: &str, frames: u32) -> Result<()> {
-    let mut machine = load(path)?;
+    let mut machine = load(&read(path)?, path, BTreeMap::new())?;
     for _ in 0..frames {
         machine.run_frame(&Input::default())?;
     }

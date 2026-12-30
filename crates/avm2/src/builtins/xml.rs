@@ -678,6 +678,20 @@ pub fn parse(vm: &mut Vm, text: &str) -> Res<Vec<Id>> {
     Ok(parser.top)
 }
 
+/// Same as `XML(text)`.
+pub fn from_text(vm: &mut Vm, text: String) -> Res<Value> {
+    xml_from(vm, &[Value::from(text)], false)
+}
+
+pub fn is_xml_name(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Value> {
+    let value = arg(args, 0);
+    if value.is_nothing() {
+        return Ok(false.into());
+    }
+    let name = vm.to_str(&value)?;
+    Ok(good_name(&name).into())
+}
+
 // ----- Values -----
 
 /// What a value means to XML.
@@ -1602,10 +1616,13 @@ fn methods(mut builder: crate::vm::Builder<'_>) -> crate::vm::Builder<'_> {
     builder
 }
 
+fn good_name(name: &str) -> bool {
+    name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.') || !c.is_ascii())
+        && name.starts_with(|c: char| c.is_alphabetic() || c == '_' || !c.is_ascii())
+}
+
 fn check_name(vm: &mut Vm, name: &str) -> Res<()> {
-    let good = name.chars().all(|c| is_name(c) && c != ':')
-        && name.starts_with(|c: char| c.is_alphabetic() || c == '_' || !c.is_ascii());
-    if good || name == "*" {
+    if good_name(name) || name == "*" {
         return Ok(());
     }
     Err(vm.type_error(1117, &format!("Invalid XML name: {name}.")))

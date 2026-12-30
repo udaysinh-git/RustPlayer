@@ -2,7 +2,9 @@
 //! load files. Data that a movie already has can be opened. Nothing is ever
 //! fetched, so every address leads to an error event.
 
-use rp_avm2::builtins::{arg, bytes, nothing, object_to_string, text_arg};
+use std::collections::BTreeMap;
+
+use rp_avm2::builtins::{amf, arg, bytes, nothing, object_to_string, text_arg};
 use rp_avm2::{Kind, Obj, PropName, Res, Str, Value, Vm};
 
 use crate::bitmap::Surface;
@@ -151,6 +153,7 @@ const INFO: &str = "contentLoaderInfo";
 const CONTENT: &str = "\0content";
 const DOMAIN: &str = "\0domain";
 const VALUES: &str = "\0values";
+const SAVE_NAME: &str = "\0name";
 
 /// Fills in what a LoaderInfo says about a movie.
 fn describe(
@@ -459,9 +462,54 @@ fn entries(vm: &Vm, object: Obj) -> Vec<(Str, Value)> {
     shown.filter_map(pair).collect()
 }
 
-/// Saved data by name. It lasts as long as the player runs.
+/// Largest amount of data one game can save.
+const MAX_SAVES: usize = 10 << 20;
+
+/// Files of saved data by name, as Flash Player would write them.
+pub type Saves = BTreeMap<String, Vec<u8>>;
+
+/// Turns one shared object into a file, to be stored by the app if it changed.
+fn save(vm: &mut Vm, object: &Value) -> Res<bool> {
+    let name = get(vm, object, SAVE_NAME)?;
+    let name = vm.to_str(&name)?;
+    let Value::Object(data) = get(vm, object, VALUES)? else { return Ok(true) };
+    let version = get(vm, object, "objectEncoding")?;
+    let old = vm.to_i32(&version)? == 0;
+    // A game that saved nothing gets no file, but an old file must be emptied.
+    let is_empty = entries(vm, data).is_empty() && !host(vm).saves.contains_key(&*name);
+    if is_empty {
+        return Ok(true);
+    }
+    let file = amf::save(vm, &name, data, old)?;
+    let player = host(vm);
+    if player.saves.get(&*name) == Some(&file) {
+        return Ok(true);
+    }
+    let others = player.saves.iter().filter(|s| *s.0 != *name).map(|s| s.1.len()).sum::<usize>();
+    if others + file.len() > MAX_SAVES {
+        return Ok(false);
+    }
+    player.saves.insert(name.to_string(), file);
+    if !player.unsaved.iter().any(|u| **u == *name) {
+        player.unsaved.push(name.to_string());
+    }
+    Ok(true)
+}
+
+/// Saves every shared object the game has opened.
+pub fn save_all(vm: &mut Vm) -> Res<()> {
+    let Some(Value::Object(store)) = host(vm).kept.get("saves").cloned() else { return Ok(()) };
+    for (_, object) in entries(vm, store) {
+        save(vm, &object)?;
+    }
+    Ok(())
+}
+
 fn shared_object(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Value> {
     let name = text_arg(vm, args, 0)?;
+    if name.is_empty() || name.contains(|c| "~%&\\;:\"',<>?# ".contains(c)) {
+        return Err(vm.error("Error", 2134, "Cannot create SharedObject."));
+    }
     let store = match host(vm).kept.get("saves").cloned() {
         Some(store) => store,
         None => {
@@ -475,8 +523,12 @@ fn shared_object(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Value> {
         return vm.get_property(&store, &key);
     }
     let object = Value::Object(vm.alloc(vm.native_class("SharedObject")));
-    let data = Value::Object(vm.new_object());
-    set(vm, &object, VALUES, data)?;
+    let data = match host(vm).saves.get(&*name).cloned() {
+        Some(file) => amf::restore(vm, &file)?,
+        None => vm.new_object(),
+    };
+    set(vm, &object, VALUES, Value::Object(data))?;
+    set(vm, &object, SAVE_NAME, Value::Str(name))?;
     vm.set_property(&store, &key, object.clone())?;
     Ok(object)
 }
@@ -540,6 +592,7 @@ fn register_net(vm: &mut Vm) {
         .build();
     vm.define("flash.net", "SharedObject", "EventDispatcher")
         .slot(VALUES, Value::Null, Kind::Any)
+        .slot(SAVE_NAME, Value::Null, Kind::Any)
         .slot("client", Value::Null, Kind::Any)
         .slot("objectEncoding", Value::Uint(3), Kind::Uint)
         .static_method("getLocal", shared_object)
@@ -547,11 +600,20 @@ fn register_net(vm: &mut Vm) {
         .static_accessor("defaultObjectEncoding", |_, _, _| Ok(Value::Uint(3)), Some(nothing))
         .getter("data", |vm, this, _| get(vm, this, VALUES))
         .getter("size", |vm, this, _| {
-            let data = get(vm, this, VALUES)?;
-            let count = data.object().map_or(0, |o| entries(vm, o).len());
-            Ok(Value::Uint(count as u32 * 16))
+            let Value::Object(data) = get(vm, this, VALUES)? else { return Ok(Value::Uint(0)) };
+            if entries(vm, data).is_empty() {
+                return Ok(Value::Uint(0));
+            }
+            let name = get(vm, this, SAVE_NAME)?;
+            let name = vm.to_str(&name)?;
+            Ok(amf::save(vm, &name, data, false)?.len().into())
         })
-        .method("flush", |_, _, _| Ok(Value::str("flushed")))
+        .method("flush", |vm, this, _| {
+            if save(vm, this)? {
+                return Ok(Value::str("flushed"));
+            }
+            Err(vm.error("Error", 2130, "Unable to flush SharedObject."))
+        })
         .method("clear", |vm, this, _| {
             if let Value::Object(o) = get(vm, this, VALUES)? {
                 vm.get_mut(o).table = None;

@@ -10,6 +10,9 @@ use crate::vm::{Bytes, MAX_BYTES, Native, Res, Throw, Vm};
 const MAX_UNPACKED: u64 = 1 << 28;
 
 pub fn register(vm: &mut Vm) {
+    for name in ["IDataInput", "IDataOutput", "IExternalizable"] {
+        vm.define("flash.utils", name, "Object").interface().build();
+    }
     vm.define("flash.utils", "ByteArray", "Object")
         .dynamic()
         .alloc(|| Native::Bytes(Box::default()))
@@ -50,7 +53,22 @@ pub fn register(vm: &mut Vm) {
                 Ok(Value::Undefined)
             },
         )
-        .accessor("objectEncoding", |_, _, _| Ok(Value::Uint(3)), super::nothing)
+        .accessor(
+            "objectEncoding",
+            |vm, t, _| Ok(Value::Uint(if own(vm, t)?.old_objects { 0 } else { 3 })),
+            |vm, t, a| {
+                let version = int_arg(vm, a, 0, 3)?;
+                if version != 0 && version != 3 {
+                    let message = "Parameter objectEncoding must be one of the accepted values.";
+                    return Err(vm.error("ArgumentError", 2008, message));
+                }
+                own(vm, t)?.old_objects = version == 0;
+                Ok(Value::Undefined)
+            },
+        )
+        .static_accessor("defaultObjectEncoding", |_, _, _| Ok(3u32.into()), Some(super::nothing))
+        .method("writeObject", super::amf::write_object)
+        .method("readObject", super::amf::read_object)
         .method("clear", |vm, t, _| {
             let bytes = own(vm, t)?;
             bytes.data = Vec::new();
@@ -201,7 +219,7 @@ fn read_text(vm: &mut Vm, this: &Value, count: usize) -> Res<Value> {
     Ok(text.into())
 }
 
-fn put(vm: &mut Vm, this: &Value, data: &[u8]) -> Res<Value> {
+pub fn put(vm: &mut Vm, this: &Value, data: &[u8]) -> Res<Value> {
     let bytes = own(vm, this)?;
     let end = bytes.pos.saturating_add(data.len());
     if end > MAX_BYTES {
