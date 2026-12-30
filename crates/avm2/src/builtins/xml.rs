@@ -1050,7 +1050,9 @@ fn set_in_list(vm: &mut Vm, object: Obj, name: &PropName, new: &Value) -> Res<()
         // values themselves.
         None if target.is_none() && is_xml(vm, new) => {
             let new = self::items(vm, new).unwrap_or_default();
-            list_of(vm, object).into_iter().for_each(|l| l.items.extend(new));
+            if let Some(list) = list_of(vm, object) {
+                list.items.extend(new);
+            }
             return Ok(());
         }
         None => {

@@ -337,6 +337,9 @@ pub fn register(vm: &mut Vm) {
             None => missing(vm, args),
         })
         .method("hasDefinition", |vm, this, args| {
+            if arg(args, 0).is_nothing() {
+                return Ok(false.into());
+            }
             Ok(definition(vm, this, args)?.is_some().into())
         })
         .method("getQualifiedDefinitionNames", |vm, _, _| Ok(vm.new_vector(Kind::Str, Vec::new())))
