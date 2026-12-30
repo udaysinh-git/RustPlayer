@@ -25,10 +25,11 @@ echo "Test suite downloaded after $SECONDS seconds"
 cd tests/tests/swfs
 
 check() {
-  local dir=$1 result
+  local dir=$1 result frames
   local out
   out=$(mktemp)
-  timeout -k 2 20 "$player" trace "$dir/test.swf" >"$out" 2>"$out.err" && result=0 || result=$?
+  frames=$(sed -n 's/^num_\(ticks\|frames\) *= *\([0-9]*\).*/\2/p' "$dir/test.toml" | head -1)
+  timeout -k 2 20 "$player" trace "$dir/test.swf" "${frames:-1}" >"$out" 2>"$out.err" && result=0 || result=$?
   if diff -q --strip-trailing-cr "$dir/output.txt" "$out" >/dev/null; then
     echo "PASS $dir"
   else

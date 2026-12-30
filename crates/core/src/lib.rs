@@ -22,10 +22,28 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What the player is pressing during one frame.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Input {
     /// One bit per key of a 16 key hex keypad.
     pub keypad: u16,
+    /// Pointer position in pixels of the framebuffer.
+    pub mouse: (f32, f32),
+    pub mouse_down: bool,
+    /// The button went down since the last frame, even if it is up again.
+    pub clicked: bool,
+    /// Lines scrolled, positive when scrolling up.
+    pub wheel: f32,
+    /// Keys pressed and released since the last frame, in order.
+    pub keys: Vec<Key>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    /// Windows virtual key code, which is also what Flash uses.
+    pub code: u32,
+    /// The character it types, 0 if none.
+    pub character: u32,
+    pub down: bool,
 }
 
 /// A loaded game. Engines get no access to files or the network: they are
@@ -34,7 +52,11 @@ pub trait Machine {
     /// Width and height of the framebuffer in pixels. Never changes.
     fn size(&self) -> (usize, usize);
     fn frame_rate(&self) -> f64;
-    fn run_frame(&mut self, input: Input) -> Result<()>;
+    fn run_frame(&mut self, input: &Input) -> Result<()>;
     /// Row by row pixels as `0x00RRGGBB`, `width * height` long.
     fn framebuffer(&self) -> &[u32];
+    /// Lines the game printed since the last call, for developers.
+    fn messages(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }

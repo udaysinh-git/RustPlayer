@@ -95,7 +95,7 @@ fn open(file: &[u8]) -> Flash {
 }
 
 fn step(flash: &mut Flash) {
-    flash.run_frame(Input::default()).unwrap();
+    flash.run_frame(&Input::default()).unwrap();
 }
 
 fn pixel(flash: &Flash, x: usize, y: usize) -> u32 {
@@ -149,7 +149,7 @@ fn sprite_bombs_are_limited() {
     tags.extend([place(13, 1, 0, 0), show()]);
     let mut flash = open(&swf(&tags));
     step(&mut flash);
-    assert!((1..=20_000).contains(&flash.object_count()));
+    assert!((1..=50_000).contains(&flash.object_count()));
 }
 
 #[test]

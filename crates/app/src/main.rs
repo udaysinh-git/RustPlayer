@@ -1,3 +1,5 @@
+mod keys;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
@@ -6,7 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 use rp_core::{Input, Machine};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -17,9 +19,9 @@ const USAGE: &str = "Usage:
   rustplayer <game>                        play a game
   rustplayer info <game.swf>               show what a Flash file contains
   rustplayer shot <game> <out.png> [n]     save frame n as an image (default 1)
-  rustplayer trace <game.swf>              run the ActionScript 3 code and show its output
+  rustplayer trace <game.swf> [n]          run n frames and show what scripts print (default 1)
 
-Plays .swf (drawing and animation only, no scripts yet) and .ch8 files.";
+Plays .swf and .ch8 files.";
 
 /// CHIP-8 keypad on the left of the keyboard, listed by key value 0 to F.
 const KEYPAD: [Key; 16] = [
@@ -42,11 +44,28 @@ const KEYPAD: [Key; 16] = [
 ];
 
 fn main() -> ExitCode {
+    // Deeply nested scripts need far more stack than the main thread has.
+    let thread = std::thread::Builder::new().stack_size(512 * 1024 * 1024).spawn(run);
+    match thread.map(|t| t.join()) {
+        Ok(Ok(code)) => code,
+        Ok(Err(_)) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["info", path] => info(path),
-        ["trace", path] => trace(path),
+        ["trace", path] => trace(path, 1),
+        ["trace", path, frames] => match frames.parse() {
+            Ok(frames) => trace(path, frames),
+            _ => Err("the number of frames must be 0 or more".into()),
+        },
         ["shot", path, out] => shot(path, out, 1),
         ["shot", path, out, frames] => match frames.parse() {
             Ok(frames) if frames > 0 => shot(path, out, frames),
@@ -99,32 +118,59 @@ fn play(path: &str) -> Result<()> {
     };
     let mut window = Window::new(&format!("{name} - RustPlayer"), width, height, options)?;
     window.set_target_fps(0);
-    let frame_time = Duration::from_secs_f64(1.0 / machine.frame_rate());
     let mut next = Instant::now();
+    let mut input = Input::default();
     while window.is_open() && !window.is_key_down(Key::Escape) {
+        read_input(&window, &mut input);
         let now = Instant::now();
         if now >= next {
-            let mut input = Input::default();
-            for (bit, key) in KEYPAD.iter().enumerate() {
-                input.keypad |= (window.is_key_down(*key) as u16) << bit;
+            machine.run_frame(&input)?;
+            input = Input { mouse: input.mouse, mouse_down: input.mouse_down, ..Input::default() };
+            for line in machine.messages() {
+                println!("{line}");
             }
-            machine.run_frame(input)?;
             window.update_with_buffer(machine.framebuffer(), width, height)?;
             // Keep a steady pace, but do not rush to catch up after a stall.
-            next = (next + frame_time).max(now);
+            next = (next + Duration::from_secs_f64(1.0 / machine.frame_rate())).max(now);
         } else {
-            // Wake up often enough that the window responds at low frame rates.
-            std::thread::sleep((next - now).min(Duration::from_millis(15)));
+            // Wake up often enough that no key press or click is missed.
+            std::thread::sleep((next - now).min(Duration::from_millis(4)));
             window.update();
         }
     }
     Ok(())
 }
 
+/// Adds what happened since the last look.
+fn read_input(window: &Window, input: &mut Input) {
+    input.keypad = 0;
+    for (bit, key) in KEYPAD.iter().enumerate() {
+        input.keypad |= (window.is_key_down(*key) as u16) << bit;
+    }
+    if let Some(position) = window.get_mouse_pos(MouseMode::Clamp) {
+        input.mouse = position;
+    }
+    let down = window.get_mouse_down(MouseButton::Left);
+    input.clicked |= down && !input.mouse_down;
+    input.mouse_down = down;
+    if let Some((_, y)) = window.get_scroll_wheel() {
+        input.wheel += y;
+    }
+    let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+    let events = [(window.get_keys_pressed(KeyRepeat::Yes), true), (window.get_keys_released(), false)];
+    for (keys, down) in events {
+        for key in keys {
+            if let Some((code, character)) = keys::flash_code(key, shift) {
+                input.keys.push(rp_core::Key { code, character: character as u32, down });
+            }
+        }
+    }
+}
+
 fn shot(path: &str, out: &str, frames: u32) -> Result<()> {
     let mut machine = load(path)?;
     for _ in 0..frames {
-        machine.run_frame(Input::default())?;
+        machine.run_frame(&Input::default())?;
     }
     let (width, height) = machine.size();
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(out)?), width as u32, height as u32);
@@ -136,19 +182,20 @@ fn shot(path: &str, out: &str, frames: u32) -> Result<()> {
     Ok(())
 }
 
-fn trace(path: &str) -> Result<()> {
-    let movie = rp_swf::parse(&read(path)?)?;
-    // Deeply nested script calls need far more stack than the main thread has.
-    let run = move || rp_flash::script::run(&movie);
-    let thread = std::thread::Builder::new().stack_size(512 * 1024 * 1024).spawn(run)?;
-    let (output, error) = thread.join().map_err(|_| "the script engine crashed")?;
-    for line in output {
-        println!("{line}");
+fn trace(path: &str, frames: u32) -> Result<()> {
+    let mut flash = rp_flash::Flash::new(rp_swf::parse(&read(path)?)?)?;
+    for frame in 0..=frames {
+        for line in flash.take_output() {
+            println!("{line}");
+        }
+        for error in flash.take_errors() {
+            eprintln!("Frame {frame}: {error}");
+        }
+        if frame < frames {
+            flash.run_scripts(&Input::default())?;
+        }
     }
-    match error {
-        Some(error) => Err(error.into()),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 fn info(path: &str) -> Result<()> {

@@ -1,7 +1,8 @@
 //! Objects, classes and property access.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -168,6 +169,26 @@ pub struct Object {
     pub table: Option<Box<Table>>,
     pub proto: Option<Obj>,
     pub native: Native,
+    pub listeners: Vec<Listener>,
+}
+
+/// A function waiting for an event.
+#[derive(Clone)]
+pub struct Listener {
+    pub kind: Str,
+    pub function: Value,
+    pub capture: bool,
+    pub priority: i32,
+}
+
+pub type Visit = fn(&dyn Any, u32, &mut dyn FnMut(&Value));
+
+/// What the player must provide for its own objects to be garbage collected.
+#[derive(Clone, Copy)]
+pub struct HostHooks {
+    /// Reports every value that the numbered host object keeps alive.
+    pub visit: Visit,
+    pub free: fn(&mut dyn Any, u32),
 }
 
 impl Object {
@@ -297,6 +318,13 @@ pub struct Vm {
     pub ns_names: Vec<(NsKind, Str)>,
     next_private: u32,
     next_table: u32,
+    /// State of the player that owns this engine.
+    pub host: Box<dyn Any>,
+    pub hooks: Option<HostHooks>,
+    free: Vec<u32>,
+    live_after_collect: usize,
+    units: Vec<Rc<Unit>>,
+    builtin_global: Option<Obj>,
     domains: Vec<Domain>,
     vectors: Vec<(Kind, ClassId)>,
     native_classes: HashMap<String, ClassId>,
@@ -334,6 +362,12 @@ impl Vm {
             ns_names: Vec::new(),
             next_private: 0,
             next_table: 1,
+            host: Box::new(()),
+            hooks: None,
+            free: Vec::new(),
+            live_after_collect: 0,
+            units: Vec::new(),
+            builtin_global: None,
             domains: vec![Domain::default()],
             vectors: Vec::new(),
             native_classes: HashMap::new(),
@@ -411,6 +445,10 @@ impl Vm {
     }
 
     pub fn add(&mut self, object: Object) -> Obj {
+        if let Some(slot) = self.free.pop() {
+            self.objects[slot as usize] = Some(object);
+            return Obj(slot);
+        }
         self.objects.push(Some(object));
         Obj(self.objects.len() as u32 - 1)
     }
@@ -424,6 +462,7 @@ impl Vm {
             table: None,
             proto: Some(info.prototype),
             native: (info.alloc)(),
+            listeners: Vec::new(),
         };
         self.add(object)
     }
@@ -1164,6 +1203,7 @@ impl Vm {
             code: RefCell::default(),
             activations: RefCell::default(),
         });
+        self.units.push(unit.clone());
         for (index, script) in unit.abc.scripts.iter().enumerate() {
             for item in &script.traits {
                 let (ns, name) = trait_name(&unit, item)?;
@@ -1199,6 +1239,7 @@ impl Vm {
             table: None,
             proto: Some(self.class(self.core.object).prototype),
             native: Native::Global,
+            listeners: Vec::new(),
         });
         let value = Value::Object(global);
         let mut scopes = Vec::clone(&scope);
@@ -1387,7 +1428,14 @@ impl Vm {
             }
         };
         let slots = vt.slots.iter().map(|s| s.default.clone()).collect();
-        let object = Object { vt, slots, table: None, proto: None, native: Native::None };
+        let object = Object {
+            vt,
+            slots,
+            table: None,
+            proto: None,
+            native: Native::None,
+            listeners: Vec::new(),
+        };
         Ok(Value::Object(self.add(object)))
     }
 
@@ -1686,6 +1734,126 @@ impl Vm {
     }
 }
 
+// ----- Garbage collection -----
+
+struct Marker<'a> {
+    vm: &'a Vm,
+    marked: Vec<bool>,
+    tables: HashSet<u32>,
+    pending: Vec<Obj>,
+}
+
+impl Marker<'_> {
+    fn object(&mut self, object: Obj) {
+        if !std::mem::replace(&mut self.marked[object.0 as usize], true) {
+            self.pending.push(object);
+        }
+    }
+
+    fn value(&mut self, value: &Value) {
+        if let Value::Object(object) = value {
+            self.object(*object);
+        }
+    }
+
+    fn func(&mut self, func: &Func) {
+        func.scope.iter().for_each(|s| self.value(&s.value));
+    }
+
+    fn table(&mut self, table: &VTable) {
+        if self.tables.insert(table.id) {
+            table.methods.iter().for_each(|m| self.func(m));
+            table.slots.iter().for_each(|s| self.value(&s.default));
+        }
+    }
+
+    fn run(&mut self) {
+        let vm = self.vm;
+        while let Some(object) = self.pending.pop() {
+            let object = vm.get(object);
+            self.table(&object.vt);
+            object.slots.iter().for_each(|v| self.value(v));
+            object.listeners.iter().for_each(|l| self.value(&l.function));
+            if let Some(proto) = object.proto {
+                self.object(proto);
+            }
+            for entry in object.table.iter().flat_map(|t| t.iter()) {
+                self.value(&entry.value);
+                if let Key::Object(key) = entry.key {
+                    self.object(key);
+                }
+            }
+            match &object.native {
+                Native::Array(items) => items.iter().flatten().for_each(|v| self.value(v)),
+                Native::Vector(vector) => vector.items.iter().for_each(|v| self.value(v)),
+                Native::Function(func, this) => {
+                    self.func(func);
+                    this.iter().for_each(|v| self.value(v));
+                }
+                Native::Host(id) => {
+                    if let Some(hooks) = vm.hooks {
+                        (hooks.visit)(&*vm.host, *id, &mut |v| self.value(v));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Vm {
+    /// Frees objects nothing refers to. Must only be called while no script is
+    /// running, because values held by running scripts are not looked at.
+    /// Returns false if there was too little to clean up.
+    pub fn collect(&mut self, roots: &[Value]) -> bool {
+        let live = self.objects.len() - self.free.len();
+        if self.depth > 0 || live < self.live_after_collect * 2 + 50_000 {
+            return false;
+        }
+        let mut marker = Marker {
+            vm: self,
+            marked: vec![false; self.objects.len()],
+            tables: HashSet::new(),
+            pending: Vec::new(),
+        };
+        roots.iter().for_each(|v| marker.value(v));
+        for object in [self.builtin_global, self.domain_memory].into_iter().flatten() {
+            marker.object(object);
+        }
+        for class in &self.classes {
+            marker.object(class.object);
+            marker.object(class.prototype);
+            marker.table(&class.instance);
+            class.init.iter().for_each(|f| marker.func(f));
+        }
+        for unit in &self.units {
+            for object in unit.globals.borrow().iter().chain(unit.classes.borrow().iter()).flatten() {
+                marker.object(*object);
+            }
+            unit.activations.borrow().values().for_each(|t| marker.table(t));
+        }
+        marker.run();
+        let marked = marker.marked;
+        let mut freed_hosts = Vec::new();
+        for (index, object) in self.objects.iter_mut().enumerate() {
+            if marked[index] {
+                continue;
+            }
+            if let Some(object) = object.take() {
+                if let Native::Host(id) = object.native {
+                    freed_hosts.push(id);
+                }
+                self.free.push(index as u32);
+            }
+        }
+        if let Some(hooks) = self.hooks {
+            freed_hosts.into_iter().for_each(|id| (hooks.free)(&mut *self.host, id));
+        }
+        self.live_after_collect = self.objects.len() - self.free.len();
+        true
+    }
+}
+
 impl Default for Vm {
     fn default() -> Self {
         Self::new()
@@ -1819,7 +1987,16 @@ impl Vm {
             list.push((ns, Definition::Global(global)));
         }
         let proto = Some(self.class(self.core.object).prototype);
-        self.add(Object { vt: Rc::new(vt), slots, table: None, proto, native: Native::Global });
+        let added = self.add(Object {
+            vt: Rc::new(vt),
+            slots,
+            table: None,
+            proto,
+            native: Native::Global,
+            listeners: Vec::new(),
+        });
+        debug_assert_eq!(added, global);
+        self.builtin_global = Some(added);
     }
 }
 
@@ -1989,6 +2166,7 @@ impl Builder<'_> {
             table: None,
             proto: base.map(|b| vm.class(b).prototype),
             native: Native::None,
+            listeners: Vec::new(),
         });
         let class_proto = vm.native_classes.get("Class").map(|c| vm.class(*c).prototype);
         let object = vm.add(Object {
@@ -1997,6 +2175,7 @@ impl Builder<'_> {
             table: None,
             proto: class_proto,
             native: Native::Class(id),
+            listeners: Vec::new(),
         });
         let constructor = Key::Str(Str::new("constructor"));
         vm.get_mut(prototype).table_mut().set_hidden(constructor, Value::Object(object));
