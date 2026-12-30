@@ -35,7 +35,7 @@ Last updated: 31 December 2026
 - [ ] 3D
 - [ ] ActionScript 1 and 2
 
-CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,777 match so far. Most of the others need player features from the list above.
+CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,832 match so far. Most of the others need player features from the list above.
 
 ### Other systems
 
@@ -54,6 +54,9 @@ rustplayer game.swf                 play a file
 rustplayer info game.swf            list what a Flash file contains and what is missing
 rustplayer shot game.swf out.png 10 save frame 10 as an image
 rustplayer trace game.swf 10        run 10 frames and print what the scripts write
+
+rustplayer shot game.swf out.png 90 steps.txt
+                                    the same, with mouse and keyboard steps from a file
 ```
 
 Press Escape to quit. Saved games are kept in `%APPDATA%\RustPlayer\saves` on Windows and `~/.local/share/rustplayer/saves` on Linux, with a folder for each game. The CHIP-8 keypad is on `1234`, `QWER`, `ASDF` and `ZXCV`.

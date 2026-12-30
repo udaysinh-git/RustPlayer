@@ -37,6 +37,11 @@ fn start(vm: &mut Vm, args: &[Value], once: bool) -> Res<Value> {
     Ok(add(vm, arg(args, 0), Some(rest), delay, once).into())
 }
 
+/// Calls a function once, after the current scripts are done.
+pub fn call_later(vm: &mut Vm, function: Value, args: Vec<Value>) {
+    add(vm, function, Some(args), 0.0, true);
+}
+
 fn clear(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Value> {
     let id = int_arg(vm, args, 0, 0)? as u32;
     host(vm).timers.retain(|t| t.id != id || t.args.is_none());

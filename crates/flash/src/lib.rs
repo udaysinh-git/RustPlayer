@@ -3,6 +3,7 @@
 mod bitmap;
 mod display;
 mod events;
+mod extras;
 mod face;
 mod field;
 mod filters;
@@ -74,7 +75,8 @@ impl Flash {
         sound::register(&mut vm);
         time::register(&mut vm);
         system::register(&mut vm);
-        let functions = [builtins::FUNCTIONS, time::FUNCTIONS, system::FUNCTIONS].concat();
+        extras::register(&mut vm);
+        let functions = [builtins::FUNCTIONS, time::FUNCTIONS, system::FUNCTIONS, extras::FUNCTIONS].concat();
         let constants = builtins::constants(&mut vm);
         vm.publish(&functions, &constants);
         display::start(&mut vm);
