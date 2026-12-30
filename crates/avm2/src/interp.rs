@@ -47,8 +47,9 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
     let length = body.code.len();
     let mut at: HashMap<u32, u32> = HashMap::new();
     let (mut ops, mut offsets, mut switches) = (Vec::new(), Vec::new(), Vec::new());
-    let mut work = vec![0u32];
-    work.extend(body.exceptions.iter().map(|e| e.target));
+    let mut work: Vec<u32> = body.exceptions.iter().map(|e| e.target).collect();
+    // Taken from the end, so the start of the function becomes instruction 0.
+    work.push(0);
     let mut jumps = Vec::new();
     while let Some(start) = work.pop() {
         let mut r = Reader { data: &body.code, pos: start as usize };
