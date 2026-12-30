@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, avm2]
   pull_request:
 
 permissions:
@@ -47,6 +47,11 @@ jobs:
         with:
           name: conformance
           path: conformance.txt
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux' && !cancelled()
+        with:
+          name: lockfile
+          path: Cargo.lock
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:
