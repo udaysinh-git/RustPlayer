@@ -256,7 +256,7 @@ pub fn display_init(vm: &mut Vm, this: &Value, _: &[Value]) -> Res<Value> {
     // Only classes meant for it can be created or extended by scripts.
     while let Some(id) = class {
         let info = vm.class(id);
-        if &*info.package == "flash.display" {
+        if info.package.starts_with("flash.") {
             let abstracts =
                 ["DisplayObject", "InteractiveObject", "DisplayObjectContainer", "Graphics"];
             if abstracts.contains(&&*info.name) {
@@ -403,6 +403,8 @@ pub fn register(vm: &mut Vm) {
         .slot("accessibilityProperties", Value::Null, Type::Any)
         .slot("rotationX", Value::Number(0.0), Type::Number)
         .slot("rotationY", Value::Number(0.0), Type::Number)
+        .slot("rotationZ", Value::Number(0.0), Type::Number)
+        .slot("metaData", Value::Null, Type::Any)
         .slot("z", Value::Number(0.0), Type::Number)
         .slot("scaleZ", Value::Number(1.0), Type::Number)
         .accessor(
@@ -868,6 +870,14 @@ fn register_container(vm: &mut Vm) {
                 }
             }
             Ok(vm.new_array(found))
+        })
+        .method("stopAllMovieClips", |vm, this, _| {
+            let mut pending = vec![this_id(vm, this)?];
+            while let Some(id) = pending.pop() {
+                set_playing(vm, id, false);
+                pending.extend(host(vm).node(id).children.iter().copied());
+            }
+            Ok(Value::Undefined)
         })
         .method("areInaccessibleObjectsUnderPoint", |_, _, _| Ok(Value::Bool(false)))
         .build();
