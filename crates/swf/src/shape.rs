@@ -8,8 +8,7 @@ pub type Point = (i32, i32);
 pub enum Fill {
     Solid(Color),
     Gradient(Gradient),
-    /// Bitmap fills are recognised but not drawn yet.
-    Bitmap,
+    Bitmap { id: u16, matrix: Matrix, repeat: bool, smooth: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +87,26 @@ pub fn read_shape(r: &mut Reader, version: u8) -> Result<Shape> {
     }
     let mut layer = Layer::default();
     read_styles(r, version, &mut layer)?;
+    Ok(Shape { bounds, layers: read_edges(r, version, layer)? })
+}
+
+/// A letter, drawn in white so that it can be tinted.
+pub fn read_glyph(r: &mut Reader) -> Result<Shape> {
+    let white = Fill::Solid([255; 4]);
+    let layer = Layer { fills: vec![white], ..Layer::default() };
+    let layers = read_edges(r, 1, layer)?;
+    let mut bounds = Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 };
+    for (x, y) in layers.iter().flat_map(|l| &l.edges).flat_map(|e| [e.from, e.to]) {
+        bounds.x_min = bounds.x_min.min(x);
+        bounds.x_max = bounds.x_max.max(x);
+        bounds.y_min = bounds.y_min.min(y);
+        bounds.y_max = bounds.y_max.max(y);
+    }
+    Ok(Shape { bounds, layers })
+}
+
+/// Reads shape records up to the end marker.
+fn read_edges(r: &mut Reader, version: u8, mut layer: Layer) -> Result<Vec<Layer>> {
     let mut fill_bits = r.ub(4)?;
     let mut line_bits = r.ub(4)?;
     let mut layers = Vec::new();
@@ -144,7 +163,7 @@ pub fn read_shape(r: &mut Reader, version: u8) -> Result<Shape> {
         }
     }
     layers.push(layer);
-    Ok(Shape { bounds, layers })
+    Ok(layers)
 }
 
 fn offset(point: Point, dx: i32, dy: i32) -> Point {
@@ -202,9 +221,10 @@ fn read_fill(r: &mut Reader, version: u8) -> Result<Fill> {
             }))
         }
         0x40..=0x43 => {
-            r.u16()?;
-            r.matrix()?;
-            Ok(Fill::Bitmap)
+            let id = r.u16()?;
+            let matrix = r.matrix()?;
+            let (repeat, smooth) = (kind & 1 == 0, kind < 0x42);
+            Ok(Fill::Bitmap { id, matrix, repeat, smooth })
         }
         _ => Err(Error::new(format!("unknown fill type {kind:#04x}"))),
     }
@@ -216,6 +236,13 @@ fn read_line(r: &mut Reader, version: u8) -> Result<Line> {
         let fill = Fill::Solid(read_color(r, version)?);
         return Ok(Line { width, fill, cap: Cap::Round, join: Join::Round });
     }
+    let (cap, join, flags) = read_line_flags(r)?;
+    let fill = if flags & 8 != 0 { read_fill(r, version)? } else { Fill::Solid(r.rgba()?) };
+    Ok(Line { width, fill, cap, join })
+}
+
+/// End caps, corners and the raw flags of a version 2 line style.
+fn read_line_flags(r: &mut Reader) -> Result<(Cap, Join, u8)> {
     let flags = r.u8()?;
     r.u8()?; // Pixel hinting and the end cap, which we draw the same as the start cap.
     let cap = match flags >> 6 {
@@ -228,6 +255,166 @@ fn read_line(r: &mut Reader, version: u8) -> Result<Line> {
         2 => Join::Miter(r.u16()? as f32 / 256.0),
         _ => Join::Round,
     };
-    let fill = if flags & 8 != 0 { read_fill(r, version)? } else { Fill::Solid(r.rgba()?) };
-    Ok(Line { width, fill, cap, join })
+    Ok((cap, join, flags))
+}
+
+/// A shape that changes into another one.
+#[derive(Debug, Clone)]
+pub struct Morph {
+    pub start: Shape,
+    pub end: Shape,
+}
+
+/// Reads DefineMorphShape, after the character id.
+pub fn read_morph(r: &mut Reader, version: u8) -> Result<Morph> {
+    let (from, to) = (r.rect()?, r.rect()?);
+    if version >= 2 {
+        r.rect()?;
+        r.rect()?;
+        r.u8()?;
+    }
+    r.u32()?;
+    let mut start = Layer::default();
+    let mut end = Layer::default();
+    for _ in 0..style_count(r, 2)? {
+        let (a, b) = read_morph_fill(r)?;
+        start.fills.push(a);
+        end.fills.push(b);
+    }
+    for _ in 0..style_count(r, 2)? {
+        let widths = (r.u16()?, r.u16()?);
+        let (mut cap, mut join, mut fill) = (Cap::Round, Join::Round, None);
+        if version >= 2 {
+            let flags;
+            (cap, join, flags) = read_line_flags(r)?;
+            if flags & 8 != 0 {
+                fill = Some(read_morph_fill(r)?);
+            }
+        }
+        let (a, b) = match fill {
+            Some(fills) => fills,
+            None => (Fill::Solid(r.rgba()?), Fill::Solid(r.rgba()?)),
+        };
+        start.lines.push(Line { width: widths.0, fill: a, cap, join });
+        end.lines.push(Line { width: widths.1, fill: b, cap, join });
+    }
+    r.align();
+    let start = Shape { bounds: from, layers: read_edges(r, 1, start)? };
+    r.align();
+    let end = Shape { bounds: to, layers: read_edges(r, 1, end)? };
+    Ok(Morph { start, end })
+}
+
+fn read_morph_fill(r: &mut Reader) -> Result<(Fill, Fill)> {
+    let kind = r.u8()?;
+    match kind {
+        0x00 => Ok((Fill::Solid(r.rgba()?), Fill::Solid(r.rgba()?))),
+        0x10 | 0x12 | 0x13 => {
+            let (from, to) = (r.matrix()?, r.matrix()?);
+            let mut stops = (Vec::new(), Vec::new());
+            for _ in 0..r.u8()? & 0xF {
+                stops.0.push((r.u8()? as f32 / 255.0, r.rgba()?));
+                stops.1.push((r.u8()? as f32 / 255.0, r.rgba()?));
+            }
+            let make = |matrix, stops| {
+                Fill::Gradient(Gradient {
+                    matrix,
+                    radial: kind != 0x10,
+                    focal_point: 0.0,
+                    spread: Spread::Pad,
+                    linear_rgb: false,
+                    stops,
+                })
+            };
+            Ok((make(from, stops.0), make(to, stops.1)))
+        }
+        0x40..=0x43 => {
+            let id = r.u16()?;
+            let (from, to) = (r.matrix()?, r.matrix()?);
+            let (repeat, smooth) = (kind & 1 == 0, kind < 0x42);
+            let make = |matrix| Fill::Bitmap { id, matrix, repeat, smooth };
+            Ok((make(from), make(to)))
+        }
+        _ => Err(Error::new(format!("unknown fill type {kind:#04x}"))),
+    }
+}
+
+impl Morph {
+    /// The shape part of the way, from 0 at the start to 1 at the end.
+    pub fn at(&self, t: f32) -> Shape {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let whole = |a: i32, b: i32| mix(a as f32, b as f32).round() as i32;
+        let point = |a: Point, b: Point| (whole(a.0, b.0), whole(a.1, b.1));
+        let color = |a: Color, b: Color| -> Color {
+            std::array::from_fn(|i| mix(a[i] as f32, b[i] as f32).round() as u8)
+        };
+        let matrix = |a: Matrix, b: Matrix| Matrix {
+            a: mix(a.a, b.a),
+            b: mix(a.b, b.b),
+            c: mix(a.c, b.c),
+            d: mix(a.d, b.d),
+            tx: mix(a.tx, b.tx),
+            ty: mix(a.ty, b.ty),
+        };
+        let fill = |a: &Fill, b: &Fill| match (a, b) {
+            (Fill::Solid(a), Fill::Solid(b)) => Fill::Solid(color(*a, *b)),
+            (Fill::Gradient(a), Fill::Gradient(b)) => Fill::Gradient(Gradient {
+                matrix: matrix(a.matrix, b.matrix),
+                stops: a
+                    .stops
+                    .iter()
+                    .zip(&b.stops)
+                    .map(|(a, b)| (mix(a.0, b.0), color(a.1, b.1)))
+                    .collect(),
+                ..a.clone()
+            }),
+            (Fill::Bitmap { id, matrix: a, repeat, smooth }, Fill::Bitmap { matrix: b, .. }) => {
+                Fill::Bitmap { id: *id, matrix: matrix(*a, *b), repeat: *repeat, smooth: *smooth }
+            }
+            _ => a.clone(),
+        };
+        // Only the start says which styles an edge has.
+        let ends: Vec<Edge> = self.end.layers.iter().flat_map(|l| l.edges.clone()).collect();
+        let mut ends = ends.into_iter();
+        let mut layers = Vec::new();
+        for (index, layer) in self.start.layers.iter().enumerate() {
+            let other = self.end.layers.get(index).unwrap_or(layer);
+            let mut edges = Vec::new();
+            for (a, b) in layer.edges.iter().zip(&mut ends) {
+                let middle = |e: &Edge| {
+                    let half = |a: i32, b: i32| ((a as i64 + b as i64) / 2) as i32;
+                    e.control.unwrap_or((half(e.from.0, e.to.0), half(e.from.1, e.to.1)))
+                };
+                let curved = a.control.is_some() || b.control.is_some();
+                edges.push(Edge {
+                    from: point(a.from, b.from),
+                    control: curved.then(|| point(middle(a), middle(&b))),
+                    to: point(a.to, b.to),
+                    ..*a
+                });
+            }
+            layers.push(Layer {
+                fills: layer.fills.iter().zip(&other.fills).map(|(a, b)| fill(a, b)).collect(),
+                lines: layer
+                    .lines
+                    .iter()
+                    .zip(&other.lines)
+                    .map(|(a, b)| Line {
+                        width: mix(a.width as f32, b.width as f32).round() as u16,
+                        fill: fill(&a.fill, &b.fill),
+                        ..a.clone()
+                    })
+                    .collect(),
+                edges,
+            });
+        }
+        let (a, b) = (self.start.bounds, self.end.bounds);
+        let bounds = Rect {
+            x_min: whole(a.x_min, b.x_min),
+            x_max: whole(a.x_max, b.x_max),
+            y_min: whole(a.y_min, b.y_min),
+            y_max: whole(a.y_max, b.y_max),
+        };
+        Shape { bounds, layers }
+    }
 }

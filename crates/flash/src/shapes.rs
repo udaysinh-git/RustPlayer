@@ -4,9 +4,11 @@ use std::collections::HashMap;
 
 use rp_swf::{Cap, ColorTransform, Edge, Fill, Gradient, Join, Layer, Matrix, Point, Shape, Spread};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
-    PathBuilder, PathSegment, Pixmap, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+    Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Path,
+    PathBuilder, PathSegment, Pattern, Pixmap, RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
+
+use crate::bitmap::Picture;
 
 /// Gradients are defined on a square reaching this far from its centre.
 const GRADIENT_EXTENT: f32 = 16384.0;
@@ -15,31 +17,64 @@ const GRADIENT_EXTENT: f32 = 16384.0;
 pub struct Drawing {
     pub parts: Vec<Part>,
     /// Size stated in the file. It can differ a little from what is drawn.
-    rect: Option<[f32; 4]>,
+    pub rect: Option<[f32; 4]>,
+    /// Overlapping outlines add up, as in letters, instead of making holes.
+    pub winding: bool,
+}
+
+/// What an area is filled with.
+#[derive(Clone)]
+pub enum Paint {
+    Solid([u8; 4]),
+    Gradient(Gradient),
+    Bitmap { picture: Picture, matrix: Matrix, repeat: bool, smooth: bool },
+}
+
+/// Finds a bitmap by its number in the file.
+pub type Pictures<'a> = &'a dyn Fn(u16) -> Option<Picture>;
+
+impl Paint {
+    /// `None` if it needs a bitmap that is missing or broken.
+    pub fn new(fill: &Fill, pictures: Pictures) -> Option<Self> {
+        Some(match fill {
+            Fill::Solid(color) => Self::Solid(*color),
+            Fill::Gradient(gradient) => Self::Gradient(gradient.clone()),
+            Fill::Bitmap { id, matrix, repeat, smooth } => Self::Bitmap {
+                picture: pictures(*id)?,
+                matrix: *matrix,
+                repeat: *repeat,
+                smooth: *smooth,
+            },
+        })
+    }
 }
 
 #[derive(Clone)]
 pub struct Part {
     pub path: Path,
-    pub fill: Fill,
+    pub fill: Paint,
     /// Set for outlines, `None` for filled areas.
     pub stroke: Option<Stroke>,
 }
 
 impl Drawing {
-    pub fn new(shape: &Shape) -> Self {
+    pub fn new(shape: &Shape, pictures: Pictures) -> Self {
         let mut parts = Vec::new();
         for layer in &shape.layers {
-            add_fills(layer, &mut parts);
-            add_lines(layer, &mut parts);
+            add_fills(layer, pictures, &mut parts);
+            add_lines(layer, pictures, &mut parts);
         }
         let b = shape.bounds;
         let rect = [b.x_min, b.y_min, b.x_max, b.y_max].map(|n| n as f32);
-        Self { parts, rect: Some(rect) }
+        Self { parts, rect: Some(rect), winding: false }
     }
 
     pub fn from_parts(parts: Vec<Part>) -> Self {
-        Self { parts, rect: None }
+        Self { parts, rect: None, winding: false }
+    }
+
+    pub fn rule(&self) -> FillRule {
+        if self.winding { FillRule::Winding } else { FillRule::EvenOdd }
     }
 
     /// True if a point, in twips, is on something drawn.
@@ -71,11 +106,38 @@ impl Drawing {
         mask: Option<&Mask>,
     ) {
         let scale = (view.sx * view.sy - view.kx * view.ky).abs().sqrt();
+        let rule = self.rule();
         for part in &self.parts {
-            let Some(shader) = shader(&part.fill, color) else { continue };
-            let paint = Paint { shader, ..Paint::default() };
+            let surface = match &part.fill {
+                Paint::Bitmap { picture, .. } => Some(picture.borrow()),
+                _ => None,
+            };
+            let tinted;
+            let shader = match (&part.fill, &surface) {
+                (Paint::Bitmap { matrix, repeat, smooth, .. }, Some(surface)) => {
+                    let mut pixels = surface.pixels.as_ref();
+                    let mut opacity = color.multiply[3].clamp(0.0, 1.0);
+                    if color.multiply[..3] != [1.0; 3] || color.add != [0.0; 4] {
+                        tinted = crate::bitmap::tint(&surface.pixels, color);
+                        pixels = tinted.as_ref();
+                        opacity = 1.0;
+                    }
+                    Some(Pattern::new(
+                        pixels,
+                        if *repeat { SpreadMode::Repeat } else { SpreadMode::Pad },
+                        if *smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest },
+                        opacity,
+                        transform(*matrix),
+                    ))
+                }
+                (Paint::Solid(solid), _) => Some(Shader::SolidColor(apply(color, *solid))),
+                (Paint::Gradient(gradient), _) => gradient_shader(gradient, color),
+                _ => None,
+            };
+            let Some(shader) = shader else { continue };
+            let paint = tiny_skia::Paint { shader, ..Default::default() };
             match &part.stroke {
-                None => canvas.fill_path(&part.path, &paint, FillRule::EvenOdd, view, mask),
+                None => canvas.fill_path(&part.path, &paint, rule, view, mask),
                 Some(stroke) if scale > 0.0 => {
                     // Flash never draws a line thinner than one pixel.
                     let stroke = Stroke { width: stroke.width.max(1.0 / scale), ..stroke.clone() };
@@ -170,7 +232,7 @@ pub fn transform(m: Matrix) -> Transform {
 
 /// An edge separates two fills. For each fill, collect the edges around it
 /// (flipping those that have it on the left) and join them into outlines.
-fn add_fills(layer: &Layer, parts: &mut Vec<Part>) {
+fn add_fills(layer: &Layer, pictures: Pictures, parts: &mut Vec<Part>) {
     let mut by_fill: Vec<Vec<Edge>> = vec![Vec::new(); layer.fills.len() + 1];
     for edge in &layer.edges {
         if edge.fill_left == edge.fill_right {
@@ -184,8 +246,8 @@ fn add_fills(layer: &Layer, parts: &mut Vec<Part>) {
         }
     }
     for (fill, edges) in layer.fills.iter().zip(&by_fill[1..]) {
-        if let Some(path) = join_edges(edges) {
-            parts.push(Part { path, fill: fill.clone(), stroke: None });
+        if let (Some(path), Some(fill)) = (join_edges(edges), Paint::new(fill, pictures)) {
+            parts.push(Part { path, fill, stroke: None });
         }
     }
 }
@@ -223,7 +285,7 @@ fn join_edges(edges: &[Edge]) -> Option<Path> {
     path.finish()
 }
 
-fn add_lines(layer: &Layer, parts: &mut Vec<Part>) {
+fn add_lines(layer: &Layer, pictures: Pictures, parts: &mut Vec<Part>) {
     let mut by_line: Vec<Vec<Edge>> = vec![Vec::new(); layer.lines.len() + 1];
     for edge in &layer.edges {
         if let Some(edges) = by_line.get_mut(edge.line) {
@@ -265,7 +327,9 @@ fn add_lines(layer: &Layer, parts: &mut Vec<Part>) {
                 stroke.miter_limit = limit.max(1.0);
             }
         }
-        parts.push(Part { path, fill: line.fill.clone(), stroke: Some(stroke) });
+        if let Some(fill) = Paint::new(&line.fill, pictures) {
+            parts.push(Part { path, fill, stroke: Some(stroke) });
+        }
     }
 }
 
@@ -274,15 +338,6 @@ fn add_edge(path: &mut PathBuilder, edge: &Edge) {
     match edge.control {
         Some((cx, cy)) => path.quad_to(cx as f32, cy as f32, x, y),
         None => path.line_to(x, y),
-    }
-}
-
-/// `None` when there is nothing to draw.
-fn shader(fill: &Fill, color: ColorTransform) -> Option<Shader<'static>> {
-    match fill {
-        Fill::Solid(solid) => Some(Shader::SolidColor(apply(color, *solid))),
-        Fill::Gradient(gradient) => gradient_shader(gradient, color),
-        Fill::Bitmap => None,
     }
 }
 

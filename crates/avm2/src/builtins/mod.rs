@@ -1,7 +1,7 @@
 //! Classes and functions of the core language.
 
 pub mod array;
-mod bytes;
+pub mod bytes;
 mod date;
 mod json;
 mod number;
@@ -236,7 +236,9 @@ fn qualified_superclass_name(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Valu
 
 fn definition_by_name(vm: &mut Vm, _: &Value, args: &[Value]) -> Res<Value> {
     let name = text_arg(vm, args, 0)?;
-    for domain in (0..vm.domain_count()).rev() {
+    // The caller's own domain first, then any other file that knows the name.
+    let own = vm.current_domain;
+    for domain in std::iter::once(own).chain((0..vm.domain_count()).rev()) {
         if let Some(value) = vm.find_class(domain, &name)? {
             return Ok(value);
         }

@@ -189,6 +189,8 @@ pub struct HostHooks {
     /// Reports every value that the numbered host object keeps alive.
     pub visit: Visit,
     pub free: fn(&mut dyn Any, u32),
+    /// Contents of a ByteArray class whose data is embedded in a file.
+    pub embedded: fn(&mut Vm, ClassId) -> Option<Vec<u8>>,
 }
 
 impl Object {
@@ -215,6 +217,8 @@ pub enum Native {
     RegExp(Box<Regex>),
     /// Data owned by the player outside the script engine.
     Host(u32),
+    /// Player data that refers to no script objects.
+    Shared(Rc<dyn Any>),
 }
 
 pub struct Vector {
@@ -311,6 +315,8 @@ pub struct Vm {
     /// When the running script must give control back.
     pub deadline: Option<Instant>,
     pub domain_memory: Option<Obj>,
+    /// Domain of the script code being run.
+    pub current_domain: usize,
     pub random: u64,
     /// Backward jumps taken, to check the clock now and then.
     pub steps: u32,
@@ -356,6 +362,7 @@ impl Vm {
             depth: 0,
             deadline: None,
             domain_memory: None,
+            current_domain: 0,
             random: 0x9E37_79B9_7F4A_7C15,
             steps: 0,
             ns_ids: HashMap::new(),
@@ -1014,7 +1021,12 @@ impl Vm {
         self.depth += 1;
         let result = match &func.code {
             Code::Native(code) => code(self, this, args),
-            Code::Abc(unit, method) => self.run(unit, *method, func, this, args),
+            Code::Abc(unit, method) => {
+                let caller = std::mem::replace(&mut self.current_domain, unit.domain);
+                let result = self.run(unit, *method, func, this, args);
+                self.current_domain = caller;
+                result
+            }
         };
         self.depth -= 1;
         result
@@ -1087,6 +1099,10 @@ impl Vm {
     pub fn new_domain(&mut self, parent: usize) -> usize {
         self.domains.push(Domain { parent: Some(parent), names: HashMap::new() });
         self.domains.len() - 1
+    }
+
+    pub fn parent_domain(&self, domain: usize) -> Option<usize> {
+        self.domains[domain].parent
     }
 
     pub fn domain_count(&self) -> usize {

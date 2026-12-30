@@ -2,17 +2,22 @@
 //! in which each frame happens.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rp_avm2::vm::{ClassId, HostHooks};
 use rp_avm2::{Native, Obj, PropName, Res, Str, Throw, Value, Vm};
-use rp_swf::{ColorTransform, Command, Matrix, Movie, Place};
+use rp_swf::{Character, ColorTransform, Command, Filter, Matrix, Movie, Place};
 
+use crate::bitmap::{Picture, Surface};
 use crate::events;
+use crate::face::Face;
+use crate::field::TextBox;
 use crate::geom::{apply_bounds, concat, invert};
 use crate::graphics::Canvas;
-use crate::shapes::{Drawing, merge};
+use crate::loader::Load;
+use crate::shapes::{Drawing, Paint, Part, merge, transform};
 use crate::time::Timer;
 
 /// Number of a display object.
@@ -24,9 +29,16 @@ const MAX_OBJECTS: usize = 200_000;
 const MAX_PLACED: usize = 50_000;
 const MAX_NESTING: usize = 64;
 
+/// Fonts that text fields may use. Grows when a file is loaded.
+pub type Fonts = Rc<RefCell<Vec<Rc<Face>>>>;
+
 /// One loaded SWF file.
 pub struct Library {
-    pub characters: HashMap<u16, Item>,
+    characters: HashMap<u16, Item>,
+    /// Shapes and pictures that were used before, ready to draw. Morph shapes
+    /// have one for each ratio.
+    drawings: RefCell<HashMap<(u16, u16), Rc<Drawing>>>,
+    pictures: RefCell<HashMap<u16, Option<Picture>>>,
     pub timeline: Rc<Frames>,
     pub symbols: HashMap<u16, String>,
     /// Entry points to run when the main timeline reaches a frame.
@@ -38,9 +50,102 @@ pub struct Library {
     pub as3: bool,
 }
 
-pub enum Item {
-    Shape(Rc<Drawing>),
+enum Item {
     Sprite(Rc<Frames>),
+    Font(Rc<Face>),
+    Other(Character),
+}
+
+/// Most drawings to keep for one file, since each step of a morph shape adds one.
+const MAX_DRAWINGS: usize = 20_000;
+
+impl Library {
+    /// A bitmap in the file, unpacked on first use.
+    pub fn picture(&self, id: u16) -> Option<Picture> {
+        if let Some(known) = self.pictures.borrow().get(&id) {
+            return known.clone();
+        }
+        let Some(Item::Other(Character::Bitmap(bitmap))) = self.characters.get(&id) else {
+            return None;
+        };
+        let picture = bitmap.decode().ok().and_then(Surface::new);
+        self.pictures.borrow_mut().insert(id, picture.clone());
+        picture
+    }
+
+    pub fn face(&self, id: u16) -> Option<Rc<Face>> {
+        match self.characters.get(&id)? {
+            Item::Font(face) => Some(face.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn data(&self, id: u16) -> Option<&[u8]> {
+        match self.characters.get(&id)? {
+            Item::Other(Character::Data(data)) => Some(data),
+            _ => None,
+        }
+    }
+
+    fn drawing(&self, id: u16, ratio: u16) -> Option<Rc<Drawing>> {
+        if let Some(known) = self.drawings.borrow().get(&(id, ratio)) {
+            return Some(known.clone());
+        }
+        let pictures = |id| self.picture(id);
+        let drawing = match self.characters.get(&id)? {
+            Item::Other(Character::Shape(shape)) => Drawing::new(shape, &pictures),
+            Item::Other(Character::Morph(morph)) => {
+                Drawing::new(&morph.at(ratio as f32 / 65535.0), &pictures)
+            }
+            Item::Other(Character::Text(text)) => self.draw_text(text),
+            _ => return None,
+        };
+        let drawing = Rc::new(drawing);
+        let mut drawings = self.drawings.borrow_mut();
+        if drawings.len() >= MAX_DRAWINGS {
+            drawings.clear();
+        }
+        drawings.insert((id, ratio), drawing.clone());
+        Some(drawing)
+    }
+
+    fn draw_text(&self, text: &rp_swf::Text) -> Drawing {
+        let place = transform(text.matrix);
+        let mut parts = Vec::new();
+        for run in &text.runs {
+            let Some(face) = self.face(run.font) else { continue };
+            let scale = run.height / face.em;
+            let mut path = tiny_skia::PathBuilder::new();
+            let mut x = run.x;
+            for (glyph, advance) in &run.glyphs {
+                let to_text = place.pre_translate(x, run.y).pre_scale(scale, scale);
+                let outline = face.numbered(*glyph as usize).0;
+                if let Some(outline) = outline.and_then(|o| o.transform(to_text)) {
+                    path.push_path(&outline);
+                }
+                x += advance;
+            }
+            if let Some(path) = path.finish() {
+                parts.push(Part { path, fill: Paint::Solid(run.color), stroke: None });
+            }
+        }
+        let b = text.bounds;
+        let rect = [b.x_min, b.y_min, b.x_max, b.y_max].map(|n| n as f32);
+        Drawing { parts, rect: Some(apply_bounds(text.matrix, rect)), winding: true }
+    }
+
+    /// The letters of a static text.
+    pub fn static_text(&self, id: u16) -> String {
+        let Some(Item::Other(Character::Text(text))) = self.characters.get(&id) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for run in &text.runs {
+            let Some(face) = self.face(run.font) else { continue };
+            out.extend(run.glyphs.iter().filter_map(|(g, _)| face.numbered(*g as usize).1));
+        }
+        out
+    }
 }
 
 pub struct Frames {
@@ -72,6 +177,27 @@ pub enum Kind {
     Sprite,
     Clip,
     Shape,
+    Morph,
+    Bitmap,
+    /// Text that never changes.
+    Label,
+    /// A text field.
+    Text,
+    Button,
+}
+
+impl Kind {
+    /// Can receive mouse events.
+    fn interactive(self) -> bool {
+        !matches!(self, Self::Shape | Self::Morph | Self::Bitmap | Self::Label)
+    }
+}
+
+/// The looks of a button: up, over, down, and the area that reacts.
+#[derive(Default)]
+pub struct Button {
+    pub looks: [Option<Id>; 4],
+    pub now: usize,
 }
 
 pub struct Node {
@@ -98,12 +224,34 @@ pub struct Node {
     pub masks: Option<Id>,
     pub clip_depth: Option<u16>,
     pub shape: Option<Rc<Drawing>>,
+    pub picture: Option<Picture>,
+    pub smooth: bool,
+    pub text: Option<Box<TextBox>>,
+    pub button: Option<Box<Button>>,
+    pub blend: &'static str,
+    pub filters: Vec<Filter>,
+    /// Shows only this part: left, top, width and height in twips.
+    pub scroll: Option<[f32; 4]>,
+    /// Class named by the timeline instead of the one linked to the character.
+    class: Option<String>,
+    /// Set on the main object of each loaded file.
+    pub info: Option<Obj>,
     pub graphics: Option<Box<Canvas>>,
     pub graphics_object: Option<Obj>,
     pub clip: Option<Box<Clip>>,
     pub mouse_enabled: bool,
     pub mouse_children: bool,
     populated: bool,
+}
+
+impl Node {
+    /// Matrix from the object's own space to that of its parent.
+    pub fn local(&self) -> Matrix {
+        match self.scroll {
+            Some([x, y, ..]) => concat(self.matrix, Matrix { tx: -x, ty: -y, ..Matrix::default() }),
+            None => self.matrix,
+        }
+    }
 }
 
 /// Rotation and scale as last set. A matrix alone cannot tell them apart.
@@ -153,6 +301,8 @@ pub struct Mouse {
     pub over: Option<Id>,
     pub pressed: Option<Id>,
     pub last_click: Option<(Id, f64)>,
+    /// The button being pointed at or held.
+    pub button: Option<Id>,
 }
 
 pub struct Player {
@@ -164,8 +314,15 @@ pub struct Player {
     class_symbols: HashMap<ClassId, Option<(usize, u16)>>,
     pub stage: Id,
     pub root: Option<Id>,
-    /// Movie clips made by scripts. They play even when not on stage.
-    loose: Vec<Id>,
+    /// Objects that play even when they are not on stage.
+    pub loose: Vec<Id>,
+    pub fonts: Fonts,
+    /// Files waiting to be opened.
+    pub loads: Vec<Load>,
+    /// Descriptions of files that were just opened.
+    pub opened: Vec<Value>,
+    /// Events to send at the start of the next frame, with their targets.
+    pub later: Vec<(Value, Value)>,
     pub broadcast: HashMap<Str, Vec<Obj>>,
     /// Every event type that something has ever listened for.
     pub listened: HashSet<Str>,
@@ -181,6 +338,8 @@ pub struct Player {
     pub height: f64,
     pub frame_rate: f64,
     pub background: [u8; 4],
+    /// Size of a stage pixel on the canvas.
+    pub zoom: f32,
     pub errors: Vec<String>,
     pub invalidated: bool,
     /// Objects the player itself needs, by name.
@@ -208,6 +367,10 @@ impl Player {
             stage: 0,
             root: None,
             loose: Vec::new(),
+            fonts: Fonts::default(),
+            loads: Vec::new(),
+            opened: Vec::new(),
+            later: Vec::new(),
             broadcast: HashMap::new(),
             listened: HashSet::new(),
             timers: Vec::new(),
@@ -220,6 +383,7 @@ impl Player {
             height,
             frame_rate,
             background,
+            zoom: 1.0,
             errors: Vec::new(),
             invalidated: false,
             kept: HashMap::new(),
@@ -266,6 +430,15 @@ impl Player {
             masks: None,
             clip_depth: None,
             shape: None,
+            picture: None,
+            smooth: false,
+            text: None,
+            button: None,
+            blend: "normal",
+            filters: Vec::new(),
+            scroll: None,
+            class: None,
+            info: None,
             graphics: None,
             graphics_object: None,
             clip: None,
@@ -293,7 +466,8 @@ impl Player {
                 continue;
             };
             self.free.push(id);
-            for child in node.children {
+            let looks = node.button.iter().flat_map(|b| b.looks).flatten();
+            for child in looks.chain(node.children) {
                 if let Some(Some(child_node)) = self.nodes.get_mut(child as usize)
                     && child_node.parent == Some(id)
                 {
@@ -325,15 +499,18 @@ impl Player {
 
     /// Matrix from the object's own space to that of the stage.
     pub fn world(&self, id: Id) -> Matrix {
-        self.ancestors(id).fold(Matrix::default(), |m, id| concat(self.node(id).matrix, m))
+        self.ancestors(id).fold(Matrix::default(), |m, id| concat(self.node(id).local(), m))
     }
 
     /// Bounds of an object and its children after applying a matrix, in twips.
     pub fn bounds(&self, id: Id, matrix: Matrix) -> Option<[f32; 4]> {
         let node = self.node(id);
+        if let Some([x, y, width, height]) = node.scroll {
+            return Some(apply_bounds(matrix, [x, y, x + width, y + height]));
+        }
         let mut all = self.own_bounds(id).map(|b| apply_bounds(matrix, b));
         for child in &node.children {
-            let matrix = concat(matrix, self.node(*child).matrix);
+            let matrix = concat(matrix, self.node(*child).local());
             if let Some(new) = self.bounds(*child, matrix) {
                 all = Some(all.map_or(new, |old| merge(old, new)));
             }
@@ -344,6 +521,15 @@ impl Player {
     /// Bounds of what the object itself draws, in its own space.
     pub fn own_bounds(&self, id: Id) -> Option<[f32; 4]> {
         let node = self.node(id);
+        if let Some(picture) = &node.picture {
+            let picture = picture.borrow();
+            let [w, h] = [picture.pixels.width(), picture.pixels.height()].map(|n| n as f32 * 20.0);
+            return (!picture.disposed).then_some([0.0, 0.0, w, h]);
+        }
+        if let Some(text) = &node.text {
+            let [x, y, w, h] = text.area.map(|n| n * 20.0);
+            return Some([x, y, x + w, y + h]);
+        }
         let shape = node.shape.as_ref().and_then(|s| s.bounds());
         let graphics = node.graphics.as_ref().and_then(|g| g.drawing().bounds());
         match (shape, graphics) {
@@ -356,6 +542,10 @@ impl Player {
     /// own space.
     pub fn covers(&self, id: Id, x: f32, y: f32) -> bool {
         let node = self.node(id);
+        if node.picture.is_some() || node.text.is_some() {
+            let inside = |b: [f32; 4]| x >= b[0] && y >= b[1] && x < b[2] && y < b[3];
+            return self.own_bounds(id).is_some_and(inside);
+        }
         node.shape.as_ref().is_some_and(|s| s.contains(x, y))
             || node.graphics.as_ref().is_some_and(|g| g.drawing().contains(x, y))
     }
@@ -377,7 +567,15 @@ impl Player {
         if node.mask.is_some_and(|m| self.has(m) && !self.covers_tree(m, stage.0, stage.1)) {
             return None;
         }
-        let (x, y) = crate::geom::apply(invert(node.matrix), x, y);
+        let (x, y) = crate::geom::apply(invert(node.local()), x, y);
+        if node.scroll.is_some_and(|[l, t, w, h]| x < l || y < t || x >= l + w || y >= t + h) {
+            return None;
+        }
+        if let Some(button) = &node.button {
+            let area = button.looks[3].filter(|area| self.has(*area))?;
+            return (node.mouse_enabled && self.covers_tree(area, stage.0, stage.1))
+                .then_some(Some(id));
+        }
         let itself = node.mouse_enabled.then_some(Some(id));
         let mut below = None;
         for (index, child) in node.children.iter().enumerate().rev() {
@@ -400,9 +598,9 @@ impl Player {
             }
         }
         if self.covers(id, x, y) {
-            return if node.kind == Kind::Shape { Some(None) } else { itself };
+            return if node.kind.interactive() { itself } else { Some(None) };
         }
-        if node.kind == Kind::Shape { below } else { None }
+        if node.kind.interactive() { None } else { below }
     }
 
     /// Object under the mouse, or the stage.
@@ -414,7 +612,12 @@ impl Player {
     }
 }
 
-pub const HOOKS: HostHooks = HostHooks { visit, free };
+pub const HOOKS: HostHooks = HostHooks { visit, free, embedded };
+
+fn embedded(vm: &mut Vm, class: ClassId) -> Option<Vec<u8>> {
+    let (library, id) = symbol_of(vm, class)?;
+    host(vm).libraries[library].data(id).map(<[u8]>::to_vec)
+}
 
 fn visit(host: &dyn Any, id: u32, found: &mut dyn FnMut(&Value)) {
     let Some(player) = host.downcast_ref::<Player>() else { return };
@@ -422,7 +625,9 @@ fn visit(host: &dyn Any, id: u32, found: &mut dyn FnMut(&Value)) {
         return;
     }
     let node = player.node(id);
+    let looks = node.button.iter().flat_map(|b| b.looks.iter().flatten());
     let related = node.parent.iter().chain(&node.children).chain(&node.mask).chain(&node.masks);
+    let related = related.chain(looks);
     for other in related.filter(|o| player.has(**o)) {
         match player.node(*other).object {
             Some(object) => found(&Value::Object(object)),
@@ -432,7 +637,7 @@ fn visit(host: &dyn Any, id: u32, found: &mut dyn FnMut(&Value)) {
             None => {}
         }
     }
-    if let Some(object) = node.graphics_object {
+    for object in [node.graphics_object, node.info].into_iter().flatten() {
         found(&Value::Object(object));
     }
     if let Some(clip) = &node.clip {
@@ -454,6 +659,9 @@ pub fn collect(vm: &mut Vm) {
     for id in used.into_iter().flatten().filter(|id| player.has(*id)) {
         roots.extend(player.node(id).object.map(Value::Object));
     }
+    roots.extend(player.opened.iter().cloned());
+    player.loads.iter().for_each(|l| roots.extend(l.values()));
+    player.later.iter().for_each(|(a, b)| roots.extend([a.clone(), b.clone()]));
     player.timers.iter().for_each(|t| t.values(&mut |v| roots.push(v.clone())));
     if !vm.collect(&roots) {
         return;
@@ -470,9 +678,10 @@ pub fn collect(vm: &mut Vm) {
     let alive = |id: Option<Id>| id.filter(|id| player.nodes[*id as usize].is_some());
     let (over, pressed) = (alive(player.mouse.over), alive(player.mouse.pressed));
     let focus = alive(player.focus);
+    let button = alive(player.mouse.button);
     let click = player.mouse.last_click.filter(|(id, _)| alive(Some(*id)).is_some());
     (player.mouse.over, player.mouse.pressed, player.focus) = (over, pressed, focus);
-    player.mouse.last_click = click;
+    (player.mouse.last_click, player.mouse.button) = (click, button);
 }
 
 /// Notes an error that no script caught. The movie goes on, as in Flash.
@@ -493,9 +702,8 @@ pub fn report<T>(vm: &mut Vm, result: Res<T>) -> Res<()> {
 
 // ----- Loading -----
 
-/// Adds the contents of a SWF file. Returns its number.
-pub fn load(vm: &mut Vm, movie: Movie, parent_domain: usize) -> Res<usize> {
-    let domain = vm.new_domain(parent_domain);
+/// Adds the contents of a SWF file to a domain. Returns the file's number.
+pub fn load(vm: &mut Vm, movie: Movie, domain: usize) -> Res<usize> {
     let mut scripts = Vec::new();
     for script in &movie.scripts {
         let unit = vm.load_abc(&script.data, domain)?;
@@ -503,18 +711,20 @@ pub fn load(vm: &mut Vm, movie: Movie, parent_domain: usize) -> Res<usize> {
             scripts.push((script.frame, unit));
         }
     }
-    let characters = movie
-        .characters
-        .into_iter()
-        .map(|(id, character)| {
-            let item = match character {
-                rp_swf::Character::Shape(shape) => Item::Shape(Rc::new(Drawing::new(&shape))),
-                rp_swf::Character::Sprite(timeline) => Item::Sprite(Frames::new(timeline)),
-            };
-            (id, item)
-        })
-        .collect();
     let player = host(vm);
+    let mut characters = HashMap::new();
+    for (id, character) in movie.characters {
+        let item = match character {
+            Character::Sprite(timeline) => Item::Sprite(Frames::new(timeline)),
+            Character::Font(font) => {
+                let face = Face::from_swf(Rc::from(font));
+                player.fonts.borrow_mut().push(face.clone());
+                Item::Font(face)
+            }
+            other => Item::Other(other),
+        };
+        characters.insert(id, item);
+    }
     let index = player.libraries.len();
     let mut symbols = HashMap::new();
     for (id, name) in movie.symbols {
@@ -524,6 +734,8 @@ pub fn load(vm: &mut Vm, movie: Movie, parent_domain: usize) -> Res<usize> {
     }
     player.libraries.push(Rc::new(Library {
         characters,
+        drawings: RefCell::default(),
+        pictures: RefCell::default(),
         timeline: Frames::new(movie.timeline),
         symbols,
         scripts,
@@ -557,6 +769,11 @@ pub fn new_root(vm: &mut Vm, library: usize) -> Id {
     id
 }
 
+/// True for the main object of a loaded file.
+fn is_root(player: &Player, id: Id) -> bool {
+    player.root == Some(id) || player.node(id).info.is_some()
+}
+
 // ----- Creating objects -----
 
 /// The display object behind a script object, made on first use.
@@ -580,6 +797,12 @@ pub fn node_of(vm: &mut Vm, value: &Value) -> Option<Id> {
         let is = |name: &str| vm.is_subclass(class, vm.native_class(name));
         let kind = if is("MovieClip") {
             Kind::Clip
+        } else if is("TextField") {
+            Kind::Text
+        } else if is("SimpleButton") {
+            Kind::Button
+        } else if is("Bitmap") {
+            Kind::Bitmap
         } else if is("DisplayObjectContainer") {
             Kind::Sprite
         } else {
@@ -589,7 +812,14 @@ pub fn node_of(vm: &mut Vm, value: &Value) -> Option<Id> {
         let is_root = symbol.is_some_and(|s| s.1 == 0);
         let player = host(vm);
         let id = player.add(kind);
-        player.node_mut(id).library = library;
+        let fonts = player.fonts.clone();
+        let node = player.node_mut(id);
+        node.library = library;
+        match kind {
+            Kind::Text => node.text = Some(Box::new(TextBox::new(fonts))),
+            Kind::Button => node.button = Some(Box::default()),
+            _ => {}
+        }
         if kind == Kind::Clip {
             let frames = match player.libraries.get(library) {
                 Some(library) if is_root => library.timeline.clone(),
@@ -619,7 +849,7 @@ fn name_instance(player: &mut Player, id: Id) {
 }
 
 /// Artwork linked to a class or to one it extends.
-fn symbol_of(vm: &mut Vm, class: ClassId) -> Option<(usize, u16)> {
+pub fn symbol_of(vm: &mut Vm, class: ClassId) -> Option<(usize, u16)> {
     if let Some(known) = host(vm).class_symbols.get(&class) {
         return *known;
     }
@@ -651,22 +881,62 @@ pub fn instantiate(vm: &mut Vm, library: usize, character: u16) -> Option<Id> {
         return None;
     }
     let source = player.libraries.get(library)?.clone();
-    let id = match source.characters.get(&character)? {
-        Item::Shape(drawing) => {
-            let id = player.add(Kind::Shape);
-            player.node_mut(id).shape = Some(drawing.clone());
-            id
-        }
-        Item::Sprite(frames) => {
-            let id = player.add(Kind::Clip);
-            player.node_mut(id).clip = Some(Clip::new(frames.clone()));
-            id
-        }
+    let item = source.characters.get(&character)?;
+    let kind = match item {
+        Item::Sprite(_) => Kind::Clip,
+        Item::Font(_) => return None,
+        Item::Other(other) => match other {
+            Character::Shape(_) => Kind::Shape,
+            Character::Morph(_) => Kind::Morph,
+            Character::Bitmap(_) => Kind::Bitmap,
+            Character::Text(_) => Kind::Label,
+            Character::Field(_) => Kind::Text,
+            Character::Button(_) => Kind::Button,
+            _ => return None,
+        },
     };
+    let id = player.add(kind);
+    let fonts = player.fonts.clone();
     let node = player.node_mut(id);
     node.library = library;
     node.character = character;
+    match item {
+        Item::Sprite(frames) => node.clip = Some(Clip::new(frames.clone())),
+        Item::Other(Character::Bitmap(_)) => node.picture = source.picture(character),
+        Item::Other(Character::Field(field)) => {
+            node.text = Some(Box::new(TextBox::from_field(field, &source, fonts)));
+        }
+        Item::Other(Character::Button(parts)) => {
+            node.button = Some(Box::default());
+            for look in 0..4 {
+                let sprite = host(vm).add(Kind::Sprite);
+                let player = host(vm);
+                let part = player.node_mut(sprite);
+                (part.library, part.parent) = (library, Some(id));
+                if let Some(button) = &mut player.node_mut(id).button {
+                    button.looks[look] = Some(sprite);
+                }
+                for part in parts.iter().filter(|p| p.states >> look & 1 != 0) {
+                    let inner = part.place.character.and_then(|c| source.characters.get(&c));
+                    if matches!(inner, Some(Item::Other(Character::Button(_)))) {
+                        continue;
+                    }
+                    put(vm, sprite, &part.place, 0);
+                }
+            }
+            show_look(host(vm), id, 0);
+        }
+        _ => node.shape = source.drawing(character, 0),
+    }
     Some(id)
+}
+
+/// Makes a button look up (0), pointed at (1) or pressed (2).
+pub fn show_look(player: &mut Player, id: Id, look: usize) {
+    let Some(button) = &mut player.node_mut(id).button else { return };
+    button.now = look;
+    let shown = button.looks[look];
+    player.node_mut(id).children = shown.into_iter().collect();
 }
 
 /// Places the objects of a clip's first frame.
@@ -677,31 +947,42 @@ fn populate(vm: &mut Vm, id: Id) {
     }
 }
 
+/// The class that a file links to one of its characters.
+pub fn linked_class(vm: &mut Vm, library: usize, character: u16) -> Res<Option<ClassId>> {
+    let Some(library) = host(vm).libraries.get(library).cloned() else { return Ok(None) };
+    let Some(name) = library.symbols.get(&character) else { return Ok(None) };
+    let class = vm.find_class(library.domain, name)?;
+    Ok(class.and_then(|c| vm.class_id(&c)))
+}
+
 fn class_for(vm: &mut Vm, id: Id) -> Res<ClassId> {
-    let (library, character, kind) = {
-        let player = host(vm);
-        let node = player.node(id);
-        (player.library(id), node.character, node.kind)
+    let (library, character, kind, named) = {
+        let node = host(vm).node(id);
+        (node.library, node.character, node.kind, node.class.clone())
     };
     let default = vm.native_class(match kind {
         Kind::Shape => "Shape",
         Kind::Sprite => "Sprite",
         Kind::Clip | Kind::Stage => "MovieClip",
+        Kind::Morph => "MorphShape",
+        Kind::Bitmap => "Bitmap",
+        Kind::Label => "StaticText",
+        Kind::Text => "TextField",
+        Kind::Button => "SimpleButton",
     });
-    let is_root = host(vm).root == Some(id);
-    if (character > 0 || is_root)
-        && let Some(name) = library.symbols.get(&character)
-        && let Some(value) = vm.find_class(library.domain, name)?
-        && let Some(class) = vm.class_id(&value)
-        && vm.is_subclass(class, vm.native_class("DisplayObject"))
-    {
-        return Ok(class);
+    let mut class = None;
+    if let Some(name) = named {
+        let domain = host(vm).library(id).domain;
+        class = vm.find_class(domain, &name)?.and_then(|c| vm.class_id(&c));
+    } else if character > 0 || is_root(host(vm), id) {
+        class = linked_class(vm, library, character)?;
     }
-    Ok(default)
+    let base = vm.native_class("DisplayObject");
+    Ok(class.filter(|c| vm.is_subclass(*c, base)).unwrap_or(default))
 }
 
 /// Gives an object its script side, runs its constructor and announces it.
-fn construct(vm: &mut Vm, id: Id) -> Res<()> {
+pub fn construct(vm: &mut Vm, id: Id) -> Res<()> {
     let class = match class_for(vm, id) {
         Ok(class) => class,
         Err(error) => {
@@ -779,7 +1060,7 @@ pub fn construct_children(vm: &mut Vm, id: Id) -> Res<()> {
     Ok(())
 }
 
-fn construct_tree(vm: &mut Vm, id: Id) -> Res<()> {
+pub fn construct_tree(vm: &mut Vm, id: Id) -> Res<()> {
     if host(vm).node(id).object.is_some() || !host(vm).library(id).as3 {
         populate(vm, id);
         construct_children(vm, id)
@@ -866,6 +1147,7 @@ fn apply_frame(vm: &mut Vm, id: Id, frame: usize) {
                 }
             }
             Command::Place(place) => run_place(vm, id, place, frame),
+            Command::Sound(_) | Command::Stream(_) => {}
         }
     }
 }
@@ -884,6 +1166,7 @@ fn run_place(vm: &mut Vm, id: Id, place: &Place, frame: usize) {
                     }
                     node.color = place.color.unwrap_or(node.color);
                 }
+                dress(host(vm), child, &place);
                 return;
             }
             place.matrix = place.matrix.or(Some(node.matrix));
@@ -900,9 +1183,32 @@ fn run_place(vm: &mut Vm, id: Id, place: &Place, frame: usize) {
     put(vm, id, &place, frame);
 }
 
+/// Applies the less common settings of a timeline to an object.
+fn dress(player: &mut Player, id: Id, place: &Place) {
+    if let Some(ratio) = place.ratio
+        && player.node(id).kind == Kind::Morph
+    {
+        let library = player.library(id);
+        let shape = library.drawing(player.node(id).character, ratio);
+        player.node_mut(id).shape = shape;
+    }
+    let node = player.node_mut(id);
+    if place.blend > 0 {
+        node.blend = crate::filters::blend_name(place.blend);
+    }
+    if !place.filters.is_empty() {
+        node.filters = place.filters.clone();
+    }
+    node.visible = place.visible.unwrap_or(node.visible);
+}
+
 /// Adds a new object to a timeline.
 fn put(vm: &mut Vm, parent: Id, place: &Place, frame: usize) {
-    let Some(character) = place.character else { return };
+    let named = place.class.as_ref().and_then(|name| {
+        let library = host(vm).library(parent);
+        library.symbols.iter().find(|(_, n)| *n == name).map(|(id, _)| *id)
+    });
+    let Some(character) = place.character.or(named) else { return };
     if host(vm).nesting(parent) >= MAX_NESTING {
         return;
     }
@@ -917,6 +1223,8 @@ fn put(vm: &mut Vm, parent: Id, place: &Place, frame: usize) {
     node.color = place.color.unwrap_or_default();
     node.clip_depth = place.clip_depth;
     node.name = place.name.as_ref().map(|n| Str::new(n));
+    node.class = place.class.clone();
+    dress(player, id, place);
     let children = &player.node(parent).children;
     let above = children.iter().position(|c| player.node(*c).depth > place.depth);
     let at = above.unwrap_or(children.len());
@@ -933,7 +1241,7 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
     for (frame, commands) in frames.commands.iter().enumerate().take(target + 1) {
         for command in commands {
             match command {
-                Command::Label(_) => {}
+                Command::Label(_) | Command::Sound(_) | Command::Stream(_) => {}
                 Command::Remove(depth) => {
                     state.remove(depth);
                 }
@@ -946,6 +1254,14 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
                         old.matrix = place.matrix.or(old.matrix);
                         old.color = place.color.or(old.color);
                         old.clip_depth = place.clip_depth.or(old.clip_depth);
+                        old.ratio = place.ratio.or(old.ratio);
+                        old.visible = place.visible.or(old.visible);
+                        if place.blend > 0 {
+                            old.blend = place.blend;
+                        }
+                        if !place.filters.is_empty() {
+                            old.filters = place.filters.clone();
+                        }
                         if place.name.is_some() {
                             old.name = place.name.clone();
                         }
@@ -971,12 +1287,13 @@ fn seek(vm: &mut Vm, id: Id, target: usize) {
             remove_placed(vm, child);
             continue;
         }
-        if let Some((place, _)) = state.remove(&node.depth)
-            && !node.scripted
-        {
-            node.matrix = place.matrix.unwrap_or_default();
-            node.pose = None;
-            node.color = place.color.unwrap_or_default();
+        if let Some((place, _)) = state.remove(&node.depth) {
+            if !node.scripted {
+                node.matrix = place.matrix.unwrap_or_default();
+                node.pose = None;
+                node.color = place.color.unwrap_or_default();
+            }
+            dress(player, child, &Place { ratio: place.ratio.or(Some(0)), ..place });
         }
     }
     let mut new: Vec<_> = state.into_values().collect();
@@ -1030,7 +1347,7 @@ fn enter(vm: &mut Vm, id: Id) {
     }
     clip.frame = next;
     clip.queued = true;
-    if host(vm).root == Some(id) {
+    if is_root(host(vm), id) {
         let library = host(vm).node(id).library;
         if let Err(error) = run_scripts_of(vm, library, next) {
             let text = vm.describe(error);
@@ -1072,15 +1389,18 @@ fn run_frame_scripts(vm: &mut Vm, id: Id) -> Res<()> {
     Ok(())
 }
 
-/// Clips made by scripts that are not inside anything.
+/// The outermost containers of everything that plays without being on stage.
 fn loose_clips(vm: &mut Vm) -> Vec<Id> {
     let player = host(vm);
-    let free = |id: &&Id| player.has(**id) && player.node(**id).parent.is_none();
-    player.loose.iter().filter(free).copied().collect()
+    let mut seen = HashSet::new();
+    let alive = player.loose.iter().filter(|id| player.has(**id));
+    let tops = alive.filter_map(|id| player.ancestors(*id).last());
+    tops.filter(|id| *id != player.stage && seen.insert(*id)).collect()
 }
 
 /// Plays one frame of everything.
 pub fn run_frame(vm: &mut Vm) -> Res<()> {
+    crate::loader::run(vm)?;
     let stage = host(vm).stage;
     let first = !std::mem::replace(&mut host(vm).loaded, true);
     enter(vm, stage);
@@ -1099,6 +1419,10 @@ pub fn run_frame(vm: &mut Vm) -> Res<()> {
     }
     events::broadcast(vm, "exitFrame")?;
     if first && let Some(info) = host(vm).kept.get("loaderInfo").cloned() {
+        events::send(vm, &info, "init", false)?;
+        events::send(vm, &info, "complete", false)?;
+    }
+    for info in std::mem::take(&mut host(vm).opened) {
         events::send(vm, &info, "init", false)?;
         events::send(vm, &info, "complete", false)?;
     }

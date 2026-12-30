@@ -13,7 +13,14 @@ pub fn register(vm: &mut Vm) {
     vm.define("flash.utils", "ByteArray", "Object")
         .dynamic()
         .alloc(|| Native::Bytes(Box::default()))
-        .init(super::nothing)
+        .init(|vm, this, _| {
+            if let (Some(class), Some(hooks)) = (vm.class_of(this), vm.hooks)
+                && let Some(data) = (hooks.embedded)(vm, class)
+            {
+                own(vm, this)?.data = data;
+            }
+            Ok(Value::Undefined)
+        })
         .accessor("length", |vm, t, _| Ok(own(vm, t)?.data.len().into()), set_length)
         .accessor("position", |vm, t, _| Ok(own(vm, t)?.pos.into()), |vm, t, a| {
             let pos = int_arg(vm, a, 0, 0)? as u32 as usize;

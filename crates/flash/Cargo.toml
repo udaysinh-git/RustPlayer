@@ -13,3 +13,5 @@ rp-core.workspace = true
 rp-avm2.workspace = true
 rp-swf.workspace = true
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+ttf-parser = "0.25"
+nanomp3 = "0.2"

@@ -1,15 +1,21 @@
 //! Reads SWF files. Input is untrusted: every read is bounds checked and
 //! sizes are capped before memory is reserved.
 
+mod bitmap;
+mod effects;
 mod reader;
 mod shape;
+mod text;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
+pub use bitmap::{Bitmap, Image, decode_image};
+pub use effects::{ButtonPart, Filter, Sound, SoundFormat, SoundStart};
 use reader::Reader;
 use rp_core::{Error, Result};
-pub use shape::{Cap, Edge, Fill, Gradient, Join, Layer, Line, Point, Shape, Spread};
+pub use shape::{Cap, Edge, Fill, Gradient, Join, Layer, Line, Morph, Point, Shape, Spread};
+pub use text::{Field, Font, Run, Text};
 
 /// Largest movie we will unpack, so a small file cannot fill up memory.
 const MAX_UNPACKED: usize = 128 * 1024 * 1024;
@@ -57,7 +63,7 @@ impl Default for ColorTransform {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Place {
     pub depth: u16,
     /// Changes the object already at this depth instead of adding one.
@@ -68,6 +74,14 @@ pub struct Place {
     /// Set when this object is a mask for the depths up to this one.
     pub clip_depth: Option<u16>,
     pub name: Option<String>,
+    /// How far a morph shape has changed, 0 to 65535.
+    pub ratio: Option<u16>,
+    /// Blend mode number, 0 when not given.
+    pub blend: u8,
+    pub filters: Vec<Filter>,
+    /// Class to create instead of the one linked to the character.
+    pub class: Option<String>,
+    pub visible: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +90,9 @@ pub enum Command {
     Remove(u16),
     /// Names the frame it is in.
     Label(String),
+    Sound(SoundStart),
+    /// The part of the soundtrack that belongs to this frame.
+    Stream(Vec<u8>),
 }
 
 /// Display list changes for each frame.
@@ -85,6 +102,14 @@ pub type Timeline = Vec<Vec<Command>>;
 pub enum Character {
     Shape(Shape),
     Sprite(Timeline),
+    Morph(Box<Morph>),
+    Bitmap(Bitmap),
+    Font(Box<Font>),
+    Text(Box<Text>),
+    Field(Box<Field>),
+    Button(Vec<ButtonPart>),
+    Sound(Sound),
+    Data(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -112,8 +137,12 @@ pub struct Movie {
     pub scripts: Vec<Script>,
     /// Character id and class name. Id 0 is the main movie.
     pub symbols: Vec<(u16, String)>,
+    /// Format of the main timeline's soundtrack.
+    pub stream: Option<SoundFormat>,
     /// Tag codes we do not handle yet, with how often each appears.
     pub unsupported: BTreeMap<u16, usize>,
+    /// Tables shared by the oldest kind of JPEG.
+    jpeg_tables: Vec<u8>,
     /// Main timeline frame being read.
     frame: usize,
     /// Tags that were skipped because their contents were broken.
@@ -141,7 +170,9 @@ pub fn parse(file: &[u8]) -> Result<Movie> {
         timeline: Vec::new(),
         scripts: Vec::new(),
         symbols: Vec::new(),
+        stream: None,
         unsupported: BTreeMap::new(),
+        jpeg_tables: Vec::new(),
         frame: 0,
         damaged: 0,
     };
@@ -239,6 +270,92 @@ fn read_tag_body(
             let shape = shape::read_shape(r, version)?;
             movie.characters.entry(id).or_insert(Character::Shape(shape));
         }
+        46 | 84 if !in_sprite => {
+            let id = r.u16()?;
+            let morph = shape::read_morph(r, if code == 84 { 2 } else { 1 })?;
+            movie.characters.entry(id).or_insert(Character::Morph(Box::new(morph)));
+        }
+        8 => movie.jpeg_tables = body.to_vec(),
+        6 | 21 | 35 | 90 if !in_sprite => {
+            let id = r.u16()?;
+            let mut alpha = Vec::new();
+            let data = match code {
+                6 => {
+                    let tables = &movie.jpeg_tables;
+                    let tables = tables.strip_suffix(&[0xFF, 0xD9]).unwrap_or(tables);
+                    let data = r.rest();
+                    let skip = if tables.is_empty() { 0 } else { 2 };
+                    [tables, data.get(skip..).unwrap_or_default()].concat()
+                }
+                21 => r.rest().to_vec(),
+                _ => {
+                    let length = r.u32()? as usize;
+                    if code == 90 {
+                        r.u16()?;
+                    }
+                    let data = r.bytes(length)?.to_vec();
+                    alpha = r.rest().to_vec();
+                    data
+                }
+            };
+            let bitmap = Bitmap::Photo { data, alpha };
+            movie.characters.entry(id).or_insert(Character::Bitmap(bitmap));
+        }
+        20 | 36 if !in_sprite => {
+            let id = r.u16()?;
+            let bitmap = Bitmap::Lossless { data: r.rest().to_vec(), has_alpha: code == 36 };
+            movie.characters.entry(id).or_insert(Character::Bitmap(bitmap));
+        }
+        10 | 48 | 75 if !in_sprite => {
+            let id = r.u16()?;
+            let font = match code {
+                10 => text::read_old_font(r)?,
+                48 => text::read_font(r, 2)?,
+                _ => text::read_font(r, 3)?,
+            };
+            movie.characters.entry(id).or_insert(Character::Font(Box::new(font)));
+        }
+        13 | 62 => {
+            let id = r.u16()?;
+            if let Some(Character::Font(font)) = movie.characters.get_mut(&id) {
+                text::read_font_info(r, if code == 62 { 2 } else { 1 }, font)?;
+            }
+        }
+        11 | 33 if !in_sprite => {
+            let id = r.u16()?;
+            let text = text::read_text(r, if code == 33 { 2 } else { 1 })?;
+            movie.characters.entry(id).or_insert(Character::Text(Box::new(text)));
+        }
+        37 if !in_sprite => {
+            let id = r.u16()?;
+            let field = text::read_field(r)?;
+            movie.characters.entry(id).or_insert(Character::Field(Box::new(field)));
+        }
+        7 | 34 if !in_sprite => {
+            let id = r.u16()?;
+            let parts = effects::read_button(r, if code == 34 { 2 } else { 1 })?;
+            movie.characters.entry(id).or_insert(Character::Button(parts));
+        }
+        14 if !in_sprite => {
+            let id = r.u16()?;
+            let sound = effects::read_sound(r)?;
+            movie.characters.entry(id).or_insert(Character::Sound(sound));
+        }
+        15 => commands.push(Command::Sound(effects::read_sound_start(r)?)),
+        18 | 45 => {
+            r.u8()?;
+            let format = effects::read_format(r)?;
+            // Only the main timeline's soundtrack is kept for now.
+            if !in_sprite {
+                movie.stream = Some(format);
+            }
+        }
+        19 => commands.push(Command::Stream(body.to_vec())),
+        87 if !in_sprite => {
+            let id = r.u16()?;
+            r.u32()?;
+            movie.characters.entry(id).or_insert(Character::Data(r.rest().to_vec()));
+        }
         // Sprites cannot contain definitions, so this never nests deeper.
         39 if !in_sprite => {
             let id = r.u16()?;
@@ -253,12 +370,10 @@ fn read_tag_body(
             let color = if r.is_empty() { None } else { Some(r.color_transform(false)?) };
             commands.push(Command::Place(Place {
                 depth,
-                is_move: false,
                 character,
                 matrix,
                 color,
-                clip_depth: None,
-                name: None,
+                ..Place::default()
             }));
         }
         26 | 70 => commands.push(Command::Place(read_place(r, code == 70)?)),
@@ -283,7 +398,7 @@ fn read_tag_body(
         }
         // Metadata, labels, debug info and names that do not affect drawing.
         69 => movie.as3 = r.u8()? & 8 != 0,
-        24 | 41 | 56 | 58 | 63 | 64 | 65 | 77 | 86 => {}
+        24 | 41 | 56 | 58 | 63 | 64 | 65 | 73 | 74 | 77 | 78 | 86 | 88 => {}
         _ => *movie.unsupported.entry(code).or_default() += 1,
     }
     Ok(())
@@ -294,18 +409,37 @@ fn read_place(r: &mut Reader, version3: bool) -> Result<Place> {
     let has = |bit: u8| flags >> bit & 1 == 1;
     let extra = if version3 { r.u8()? } else { 0 };
     let depth = r.u16()?;
+    let mut class = None;
     if extra & 0x08 != 0 || (extra & 0x10 != 0 && has(1)) {
-        r.string()?;
+        class = Some(r.string()?);
     }
     let character = if has(1) { Some(r.u16()?) } else { None };
     let matrix = if has(2) { Some(r.matrix()?) } else { None };
     let color = if has(3) { Some(r.color_transform(true)?) } else { None };
-    if has(4) {
-        r.u16()?;
-    }
+    let ratio = if has(4) { Some(r.u16()?) } else { None };
     let name = if has(5) { Some(r.string()?) } else { None };
     let clip_depth = if has(6) { Some(r.u16()?) } else { None };
-    Ok(Place { depth, is_move: has(0), character, matrix, color, clip_depth, name })
+    let filters = if extra & 0x01 != 0 { effects::read_filters(r)? } else { Vec::new() };
+    let blend = if extra & 0x02 != 0 { r.u8()? } else { 0 };
+    if extra & 0x04 != 0 {
+        r.u8()?;
+    }
+    let visible = if extra & 0x20 != 0 { Some(r.u8()? != 0) } else { None };
+    let is_move = has(0);
+    Ok(Place {
+        depth,
+        is_move,
+        character,
+        matrix,
+        color,
+        clip_depth,
+        name,
+        ratio,
+        blend,
+        filters,
+        class,
+        visible,
+    })
 }
 
 pub fn tag_name(code: u16) -> &'static str {
