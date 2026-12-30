@@ -35,7 +35,7 @@ Last updated: 31 December 2026
 - [ ] 3D
 - [ ] ActionScript 1 and 2
 
-CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,832 match so far. Most of the others need player features from the list above.
+CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,846 match so far. Most of the others need player features from the list above.
 
 ### Other systems
 
