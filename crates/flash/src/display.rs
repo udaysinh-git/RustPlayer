@@ -362,7 +362,7 @@ pub fn register(vm: &mut Vm) {
         })
         .getter("stage", |vm, this, _| {
             let id = this_id(vm, this)?;
-            let stage = Some(host(vm).stage).filter(|_| host(vm).on_stage(id));
+            let stage = host(vm).on_stage(id).then_some(host(vm).stage);
             Ok(object_of(vm, stage))
         })
         .getter("root", get_root)
@@ -802,7 +802,7 @@ fn step(vm: &mut Vm, this: &Value, by: i64) -> Res<Value> {
 
 fn add_frame_script(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let id = this_id(vm, this)?;
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         let frame = vm.to_i32(&pair[0])?;
         let Some(clip) = &mut host(vm).node_mut(id).clip else { break };
         if frame < 0 {
