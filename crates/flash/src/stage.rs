@@ -47,6 +47,7 @@ pub struct Library {
     frame_rate: f32,
     pub timeline: Rc<Frames>,
     pub symbols: HashMap<u16, String>,
+    grids: HashMap<u16, [f32; 4]>,
     /// Entry points to run when the main timeline reaches a frame.
     pub scripts: Vec<(usize, Rc<rp_avm2::vm::Unit>)>,
     pub domain: usize,
@@ -269,6 +270,11 @@ pub struct Node {
     pub filters: Vec<Filter>,
     /// Shows only this part: left, top, width and height in twips.
     pub scroll: Option<[f32; 4]>,
+    /// The part that stretches when the object is scaled: left, top, right and
+    /// bottom in twips.
+    pub grid: Option<[f32; 4]>,
+    /// Object that reacts to the mouse in place of this one.
+    pub hit_area: Option<Id>,
     /// Class named by the timeline instead of the one linked to the character.
     class: Option<String>,
     /// Set on the main object of each loaded file.
@@ -481,6 +487,8 @@ impl Player {
             blend: "normal",
             filters: Vec::new(),
             scroll: None,
+            grid: None,
+            hit_area: None,
             class: None,
             info: None,
             graphics: None,
@@ -641,7 +649,12 @@ impl Player {
                 None => {}
             }
         }
-        if self.covers(id, x, y) {
+        let area = node.hit_area.filter(|area| self.has(*area));
+        let covered = match area {
+            Some(area) => self.covers_tree(area, stage.0, stage.1),
+            None => self.covers(id, x, y),
+        };
+        if covered {
             return if node.kind.interactive() { itself } else { Some(None) };
         }
         if node.kind.interactive() { None } else { below }
@@ -671,6 +684,7 @@ fn visit(host: &dyn Any, id: u32, found: &mut dyn FnMut(&Value)) {
     let node = player.node(id);
     let looks = node.button.iter().flat_map(|b| b.looks.iter().flatten());
     let related = node.parent.iter().chain(&node.children).chain(&node.mask).chain(&node.masks);
+    let related = related.chain(&node.hit_area);
     let related = related.chain(looks);
     for other in related.filter(|o| player.has(**o)) {
         match player.node(*other).object {
@@ -787,6 +801,11 @@ pub fn load(vm: &mut Vm, movie: Movie, domain: usize) -> Res<usize> {
         frame_rate: movie.frame_rate,
         timeline: Frames::new(movie.timeline),
         symbols,
+        grids: movie
+            .grids
+            .into_iter()
+            .map(|(id, r)| (id, [r.x_min, r.y_min, r.x_max, r.y_max].map(|n| n as f32)))
+            .collect(),
         scripts,
         domain,
         version: movie.version,
@@ -949,6 +968,7 @@ pub fn instantiate(vm: &mut Vm, library: usize, character: u16) -> Option<Id> {
     let node = player.node_mut(id);
     node.library = library;
     node.character = character;
+    node.grid = source.grids.get(&character).copied();
     match item {
         Item::Sprite(frames) => node.clip = Some(Clip::new(frames.clone())),
         Item::Other(Character::Bitmap(_)) => node.picture = source.picture(character),

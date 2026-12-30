@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use rp_avm2::{Res, Vm, builtins};
 use rp_core::{Error, Input, Machine, Result};
 use rp_swf::{ColorTransform, Matrix, Movie};
-use stage::{Id, Player, host, player};
+use stage::{Id, Kind, Player, host, player};
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
 };
@@ -304,11 +304,25 @@ pub(crate) fn draw_inside(
     if let Some(text) = &node.text {
         draw_text(text, player.focus == Some(id) && text.input, canvas, view, color, mask);
     }
-    if let Some(shape) = &node.shape {
-        shape.draw(canvas, view, color, mask);
-    }
-    if let Some(graphics) = &node.graphics {
-        graphics.drawing().draw(canvas, view, color, mask);
+    // Shapes drawn on an object with a grid stretch in a special way.
+    let owner = if node.kind == Kind::Shape { node.parent.map(|p| player.node(p)) } else { None };
+    let owner = owner.filter(|p| p.grid.is_some());
+    let place = owner.map_or(Matrix::default(), |_| geom::invert(node.local()));
+    let owner = owner.unwrap_or(node);
+    let sliced = |drawing: &shapes::Drawing| {
+        let (grid, m) = (geom::apply_bounds(place, owner.grid?), owner.matrix);
+        let scale = (m.a.hypot(m.b), m.c.hypot(m.d));
+        if (scale.0 - 1.0).abs() < 0.001 && (scale.1 - 1.0).abs() < 0.001 {
+            return None;
+        }
+        Some(drawing.slice(grid, drawing.bounds()?, scale))
+    };
+    let drawings = [node.shape.clone(), node.graphics.as_ref().map(|g| g.drawing())];
+    for drawing in drawings.into_iter().flatten() {
+        match sliced(&drawing) {
+            Some(sliced) => sliced.draw(canvas, view, color, mask),
+            None => drawing.draw(canvas, view, color, mask),
+        }
     }
     // Masks on the timeline cover the depths up to a limit.
     let mut layer: Option<(u16, Option<Mask>)> = None;

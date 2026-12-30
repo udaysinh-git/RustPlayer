@@ -1,5 +1,8 @@
 //! flash.display.Graphics: drawing from scripts.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rp_avm2::builtins::{arg, array, int_arg, number_arg, text_arg};
 use rp_avm2::{Kind, Res, Value, Vm};
 use rp_swf::{Gradient, Matrix, Spread};
@@ -26,13 +29,18 @@ pub struct Canvas {
     /// Lines that belong on top of the fill in progress.
     lines: Vec<(Stroke, Paint, Vec<Step>)>,
     pen: (f32, f32),
+    /// All of the above ready to draw, until something changes.
+    ready: RefCell<Option<Rc<Drawing>>>,
 }
 
 impl Canvas {
-    pub fn drawing(&self) -> Drawing {
-        let mut parts = self.done.clone();
-        self.pending(&mut parts);
-        Drawing::from_parts(parts)
+    pub fn drawing(&self) -> Rc<Drawing> {
+        let make = || {
+            let mut parts = self.done.clone();
+            self.pending(&mut parts);
+            Rc::new(Drawing::from_parts(parts))
+        };
+        self.ready.borrow_mut().get_or_insert_with(make).clone()
     }
 
     fn pending(&self, parts: &mut Vec<Part>) {
@@ -161,7 +169,9 @@ fn owner(vm: &Vm, this: &Value) -> Option<Id> {
 
 fn edit(vm: &mut Vm, this: &Value, change: impl FnOnce(&mut Canvas)) -> Res<Value> {
     if let Some(id) = owner(vm, this) {
-        change(host(vm).node_mut(id).graphics.get_or_insert_default());
+        let canvas = host(vm).node_mut(id).graphics.get_or_insert_default();
+        canvas.ready.take();
+        change(canvas);
     }
     Ok(Value::Undefined)
 }

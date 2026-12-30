@@ -399,7 +399,27 @@ pub fn register(vm: &mut Vm) {
         .accessor("scrollRect", get_scroll, set_scroll)
         .slot("cacheAsBitmap", Value::Bool(false), Type::Bool)
         .slot("opaqueBackground", Value::Null, Type::Any)
-        .slot("scale9Grid", Value::Null, Type::Any)
+        .accessor(
+            "scale9Grid",
+            |vm, this, _| {
+                let id = this_id(vm, this)?;
+                let Some([l, t, r, b]) = host(vm).node(id).grid else { return Ok(Value::Null) };
+                let rect = [l, t, r - l, b - t].map(|n| n as f64 / 20.0);
+                Ok(make(vm, "Rectangle", &rect))
+            },
+            |vm, this, args| {
+                let id = this_id(vm, this)?;
+                let rect = match arg(args, 0) {
+                    Value::Object(o) => {
+                        let [x, y, w, h] = geom::fields(vm, &Value::Object(o)).map(to_twips);
+                        Some([x, y, x + w, y + h])
+                    }
+                    _ => None,
+                };
+                host(vm).node_mut(id).grid = rect;
+                Ok(Value::Undefined)
+            },
+        )
         .slot("accessibilityProperties", Value::Null, Type::Any)
         .slot("rotationX", Value::Number(0.0), Type::Number)
         .slot("rotationY", Value::Number(0.0), Type::Number)
@@ -551,7 +571,20 @@ pub fn register(vm: &mut Vm) {
     vm.define("flash.display", "Sprite", "DisplayObjectContainer")
         .slot("buttonMode", Value::Bool(false), Type::Bool)
         .slot("useHandCursor", Value::Bool(true), Type::Bool)
-        .slot("hitArea", Value::Null, Type::Any)
+        .accessor(
+            "hitArea",
+            |vm, this, _| {
+                let id = this_id(vm, this)?;
+                let area = host(vm).node(id).hit_area;
+                Ok(object_of(vm, area))
+            },
+            |vm, this, args| {
+                let id = this_id(vm, this)?;
+                let area = node_of(vm, &arg(args, 0));
+                host(vm).node_mut(id).hit_area = area;
+                Ok(Value::Undefined)
+            },
+        )
         .slot("soundTransform", Value::Null, Type::Any)
         .getter("graphics", get_graphics)
         .getter("dropTarget", |_, _, _| Ok(Value::Null))

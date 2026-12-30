@@ -73,6 +73,55 @@ impl Drawing {
         Self { parts, rect: None, winding: false }
     }
 
+    /// Moves everything outside `grid` so that it keeps its size when all of it
+    /// is scaled by `scale`. Only the inside of the grid then stretches.
+    pub fn slice(&self, grid: [f32; 4], bounds: [f32; 4], scale: (f32, f32)) -> Self {
+        let map = |n: f32, axis: usize, scale: f32| {
+            let (low, high) = (bounds[axis], bounds[axis + 2]);
+            let (from, to) = (grid[axis].clamp(low, high), grid[axis + 2].clamp(low, high));
+            let new_from = low + (from - low) / scale;
+            let new_to = high - (high - to) / scale;
+            // Too small for the edges alone: scale everything as usual.
+            if scale <= 0.0 || new_to <= new_from || to <= from {
+                n
+            } else if n <= from {
+                low + (n - low) / scale
+            } else if n >= to {
+                high - (high - n) / scale
+            } else {
+                new_from + (n - from) * (new_to - new_from) / (to - from)
+            }
+        };
+        let point = |p: tiny_skia::Point| (map(p.x, 0, scale.0), map(p.y, 1, scale.1));
+        let warp = |part: &Part| {
+            let mut path = PathBuilder::new();
+            for segment in part.path.segments() {
+                match segment {
+                    PathSegment::MoveTo(p) => {
+                        let (x, y) = point(p);
+                        path.move_to(x, y);
+                    }
+                    PathSegment::LineTo(p) => {
+                        let (x, y) = point(p);
+                        path.line_to(x, y);
+                    }
+                    PathSegment::QuadTo(c, p) => {
+                        let ((cx, cy), (x, y)) = (point(c), point(p));
+                        path.quad_to(cx, cy, x, y);
+                    }
+                    PathSegment::CubicTo(c, d, p) => {
+                        let ((cx, cy), (dx, dy), (x, y)) = (point(c), point(d), point(p));
+                        path.cubic_to(cx, cy, dx, dy, x, y);
+                    }
+                    PathSegment::Close => path.close(),
+                }
+            }
+            Some(Part { path: path.finish()?, ..part.clone() })
+        };
+        let parts = self.parts.iter().filter_map(warp).collect();
+        Self { parts, rect: self.rect, winding: self.winding }
+    }
+
     pub fn rule(&self) -> FillRule {
         if self.winding { FillRule::Winding } else { FillRule::EvenOdd }
     }
@@ -107,7 +156,18 @@ impl Drawing {
     ) {
         let scale = (view.sx * view.sy - view.kx * view.ky).abs().sqrt();
         let rule = self.rule();
+        let (right, bottom) = (canvas.width() as f32, canvas.height() as f32);
         for part in &self.parts {
+            // Most of a large level is outside the window.
+            let edge = part.stroke.as_ref().map_or(0.0, |s| s.width * scale * s.miter_limit.max(1.0));
+            if let Some(area) = part.path.bounds().transform(view)
+                && (area.right() + edge < -1.0
+                    || area.bottom() + edge < -1.0
+                    || area.left() - edge > right + 1.0
+                    || area.top() - edge > bottom + 1.0)
+            {
+                continue;
+            }
             let surface = match &part.fill {
                 Paint::Bitmap { picture, .. } => Some(picture.borrow()),
                 _ => None,

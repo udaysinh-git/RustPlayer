@@ -137,6 +137,8 @@ pub struct Movie {
     pub scripts: Vec<Script>,
     /// Character id and class name. Id 0 is the main movie.
     pub symbols: Vec<(u16, String)>,
+    /// Parts of sprites and buttons that stretch, while the rest keeps its size.
+    pub grids: HashMap<u16, Rect>,
     /// Format of the main timeline's soundtrack.
     pub stream: Option<SoundFormat>,
     /// Tag codes we do not handle yet, with how often each appears.
@@ -170,6 +172,7 @@ pub fn parse(file: &[u8]) -> Result<Movie> {
         timeline: Vec::new(),
         scripts: Vec::new(),
         symbols: Vec::new(),
+        grids: HashMap::new(),
         stream: None,
         unsupported: BTreeMap::new(),
         jpeg_tables: Vec::new(),
@@ -398,7 +401,11 @@ fn read_tag_body(
         }
         // Metadata, labels, debug info and names that do not affect drawing.
         69 => movie.as3 = r.u8()? & 8 != 0,
-        24 | 41 | 56 | 58 | 63 | 64 | 65 | 73 | 74 | 77 | 78 | 86 | 88 => {}
+        78 => {
+            let id = r.u16()?;
+            movie.grids.insert(id, r.rect()?);
+        }
+        24 | 41 | 56 | 58 | 63 | 64 | 65 | 73 | 74 | 77 | 86 | 88 => {}
         _ => *movie.unsupported.entry(code).or_default() += 1,
     }
     Ok(())
