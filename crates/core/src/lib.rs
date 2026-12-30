@@ -44,6 +44,18 @@ pub struct Key {
     /// The character it types, 0 if none.
     pub character: u32,
     pub down: bool,
+    pub effect: KeyEffect,
+}
+
+/// What a key does. Real keys do both, but test scripts keep the two apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyEffect {
+    #[default]
+    Both,
+    /// Only tells the game about the key.
+    Events,
+    /// Only changes the text field that has the focus.
+    Text,
 }
 
 /// A loaded game. Engines get no access to files or the network: they are
@@ -53,6 +65,10 @@ pub trait Machine {
     fn size(&self) -> (usize, usize);
     fn frame_rate(&self) -> f64;
     fn run_frame(&mut self, input: &Input) -> Result<()>;
+    /// Handles input between two frames, for games that care about its order.
+    fn handle_input(&mut self, _input: &Input) -> Result<()> {
+        Ok(())
+    }
     /// Row by row pixels as `0x00RRGGBB`, `width * height` long.
     fn framebuffer(&self) -> &[u32];
     /// Sound made since the last call: left and right in turn, 44,100 of each

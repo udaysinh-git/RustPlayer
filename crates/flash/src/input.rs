@@ -1,7 +1,7 @@
 //! Turns mouse and keyboard input into events.
 
 use rp_avm2::{Res, Value, Vm};
-use rp_core::Input;
+use rp_core::{Input, KeyEffect};
 
 use crate::events::{dispatch, get, make};
 use crate::geom::{apply, invert};
@@ -165,31 +165,43 @@ pub fn handle(vm: &mut Vm, input: &Input) -> Res<()> {
         send(vm, target, "mouseWheel", None, (input.wheel * 3.0) as i32)?;
     }
     for key in &input.keys {
-        let player = host(vm);
-        let kind = if key.down { "keyDown" } else { "keyUp" };
-        if key.down {
-            player.keys.insert(key.code);
-        } else {
-            player.keys.remove(&key.code);
+        if key.effect != KeyEffect::Text {
+            send_key(vm, key)?;
         }
-        let [ctrl, shift] = [17, 16].map(|key| Value::Bool(player.keys.contains(&key)));
-        let focus = player.focus.filter(|id| player.on_stage(*id)).unwrap_or(player.stage);
-        let Some(object) = player.node(focus).object.map(Value::Object) else { continue };
-        let rest = [
-            Value::Uint(key.character),
-            Value::Uint(key.code),
-            Value::Uint(0),
-            ctrl,
-            Value::Bool(false),
-            shift,
-        ];
-        let event = make(vm, "KeyboardEvent", kind, true, &rest)?;
-        dispatch(vm, &object, &event)?;
-        if key.down && host(vm).has(focus) {
+        let player = host(vm);
+        let focus = player.focus.filter(|id| player.on_stage(*id));
+        if key.down
+            && key.effect != KeyEffect::Events
+            && let Some(focus) = focus
+        {
             let character = char::from_u32(key.character).unwrap_or_default();
             field::type_key(vm, focus, key.code, character)?;
         }
     }
+    Ok(())
+}
+
+fn send_key(vm: &mut Vm, key: &rp_core::Key) -> Res<()> {
+    let player = host(vm);
+    let kind = if key.down { "keyDown" } else { "keyUp" };
+    if key.down {
+        player.keys.insert(key.code);
+    } else {
+        player.keys.remove(&key.code);
+    }
+    let [ctrl, shift] = [17, 16].map(|key| Value::Bool(player.keys.contains(&key)));
+    let focus = player.focus.filter(|id| player.on_stage(*id)).unwrap_or(player.stage);
+    let Some(object) = player.node(focus).object.map(Value::Object) else { return Ok(()) };
+    let rest = [
+        Value::Uint(key.character),
+        Value::Uint(key.code),
+        Value::Uint(0),
+        ctrl,
+        Value::Bool(false),
+        shift,
+    ];
+    let event = make(vm, "KeyboardEvent", kind, true, &rest)?;
+    dispatch(vm, &object, &event)?;
     Ok(())
 }
 

@@ -116,6 +116,13 @@ impl Flash {
         std::mem::take(&mut host(&mut self.vm).errors)
     }
 
+    /// Handles input without running a frame.
+    pub fn send_input(&mut self, input: &Input) -> Result<()> {
+        self.vm.deadline = Some(Instant::now() + TIME_LIMIT);
+        let result = input::handle(&mut self.vm, input);
+        result.map_err(|e| Error::new(self.vm.describe(e)))
+    }
+
     /// Runs a frame without drawing it.
     pub fn run_scripts(&mut self, input: &Input) -> Result<()> {
         self.vm.deadline = Some(Instant::now() + TIME_LIMIT);
@@ -171,6 +178,10 @@ impl Machine for Flash {
         self.run_scripts(input)?;
         self.draw();
         Ok(())
+    }
+
+    fn handle_input(&mut self, input: &Input) -> Result<()> {
+        self.send_input(input)
     }
 
     fn framebuffer(&self) -> &[u32] {

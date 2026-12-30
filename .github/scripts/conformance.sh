@@ -7,6 +7,7 @@ set -euo pipefail
 player=$(realpath "$1")
 revision=$(grep -o '[0-9a-f]\{40\}' "$(dirname "$0")/samples.sh" | head -1)
 baseline=$(cat "$(dirname "$0")/conformance-baseline.txt")
+converter=$(realpath "$(dirname "$0")/input.py")
 work=$(mktemp -d)
 report=$(realpath -m "$2")
 
@@ -29,7 +30,11 @@ check() {
   local out
   out=$(mktemp)
   frames=$(sed -n 's/^num_\(ticks\|frames\) *= *\([0-9]*\).*/\2/p' "$dir/test.toml" | head -1)
-  timeout -k 2 20 "$player" trace "$dir/test.swf" "${frames:-1}" >"$out" 2>"$out.err" && result=0 || result=$?
+  local input=()
+  if [ -f "$dir/input.json" ]; then
+    python3 -I "$converter" "$dir/input.json" >"$out.steps" && input=("$out.steps")
+  fi
+  timeout -k 2 20 "$player" trace "$dir/test.swf" "${frames:-1}" "${input[@]}" >"$out" 2>"$out.err" && result=0 || result=$?
   if diff -q --strip-trailing-cr "$dir/output.txt" "$out" >/dev/null; then
     echo "PASS $dir"
   else
@@ -41,12 +46,12 @@ check() {
     [ "$result" -ge 100 ] && why="CRASH $result $why"
     echo "FAIL $dir | $why"
   fi
-  rm -f "$out" "$out.err"
+  rm -f "$out" "$out.err" "$out.steps"
 }
 export -f check
 # Keep a runaway program from using up the machine's memory.
 ulimit -v 4000000
-export player
+export player converter
 
 find avm2 from_avmplus -name output.txt -printf '%h\n' | sort |
   xargs -P 4 -I{} bash -c '[ -f "$1/test.swf" ] && check "$1" || true' _ {} | sort -k2 >"$report"
