@@ -189,6 +189,15 @@ impl Library {
 pub struct Frames {
     pub commands: Vec<Vec<Command>>,
     pub labels: Vec<(usize, Str)>,
+    /// First frame and name of each scene. Empty if there is only one.
+    scenes: Vec<(usize, Str)>,
+}
+
+/// A part of a timeline with a name of its own.
+pub struct Scene {
+    pub name: Str,
+    pub first: usize,
+    pub len: usize,
 }
 
 impl Frames {
@@ -201,7 +210,47 @@ impl Frames {
                 }
             }
         }
-        Rc::new(Self { commands, labels })
+        Rc::new(Self { commands, labels, scenes: Vec::new() })
+    }
+
+    fn with_scenes(
+        commands: Vec<Vec<Command>>,
+        scenes: &[(u32, String)],
+        labels: &[(u32, String)],
+    ) -> Rc<Self> {
+        let mut frames = Self::new(commands);
+        if let Some(frames) = Rc::get_mut(&mut frames)
+            && !scenes.is_empty()
+        {
+            let convert = |list: &[(u32, String)]| {
+                let mut list: Vec<_> =
+                    list.iter().map(|(frame, name)| (*frame as usize, Str::new(name))).collect();
+                list.sort_by_key(|(frame, _)| *frame);
+                list
+            };
+            frames.scenes = convert(scenes);
+            frames.labels = convert(labels);
+        }
+        frames
+    }
+
+    pub fn scenes(&self) -> Vec<Scene> {
+        if self.scenes.is_empty() {
+            return vec![Scene { name: Str::new(""), first: 0, len: self.len() }];
+        }
+        let ends = self.scenes.iter().skip(1).map(|(first, _)| *first).chain([self.len()]);
+        let scenes = self.scenes.iter().zip(ends);
+        let scene = |((first, name), end): (&(usize, Str), usize)| Scene {
+            name: name.clone(),
+            first: *first,
+            len: end.saturating_sub(*first),
+        };
+        scenes.map(scene).collect()
+    }
+
+    /// The scene that a frame is in.
+    pub fn scene_at(&self, frame: usize) -> usize {
+        self.scenes.iter().rposition(|(first, _)| *first <= frame).unwrap_or(0)
     }
 
     pub fn len(&self) -> usize {
@@ -803,7 +852,7 @@ pub fn load(vm: &mut Vm, movie: Movie, domain: usize) -> Res<usize> {
         stream: movie.stream,
         soundtrack: RefCell::default(),
         frame_rate: movie.frame_rate,
-        timeline: Frames::new(movie.timeline),
+        timeline: Frames::with_scenes(movie.timeline, &movie.scenes, &movie.labels),
         symbols,
         grids: movie
             .grids

@@ -139,6 +139,11 @@ pub struct Movie {
     pub symbols: Vec<(u16, String)>,
     /// Parts of sprites and buttons that stretch, while the rest keeps its size.
     pub grids: HashMap<u16, Rect>,
+    /// First frame and name of each scene.
+    pub scenes: Vec<(u32, String)>,
+    /// Frame and text of each label of the main timeline, for files that list
+    /// their scenes.
+    pub labels: Vec<(u32, String)>,
     /// Format of the main timeline's soundtrack.
     pub stream: Option<SoundFormat>,
     /// Tag codes we do not handle yet, with how often each appears.
@@ -173,6 +178,8 @@ pub fn parse(file: &[u8]) -> Result<Movie> {
         scripts: Vec::new(),
         symbols: Vec::new(),
         grids: HashMap::new(),
+        scenes: Vec::new(),
+        labels: Vec::new(),
         stream: None,
         unsupported: BTreeMap::new(),
         jpeg_tables: Vec::new(),
@@ -401,11 +408,21 @@ fn read_tag_body(
         }
         // Metadata, labels, debug info and names that do not affect drawing.
         69 => movie.as3 = r.u8()? & 8 != 0,
+        86 if !in_sprite => {
+            let mut read = |list: &mut Vec<(u32, String)>| -> Result<()> {
+                for _ in 0..r.packed()? {
+                    list.push((r.packed()?, r.string()?));
+                }
+                Ok(())
+            };
+            read(&mut movie.scenes)?;
+            read(&mut movie.labels)?;
+        }
         78 => {
             let id = r.u16()?;
             movie.grids.insert(id, r.rect()?);
         }
-        24 | 41 | 56 | 58 | 63 | 64 | 65 | 73 | 74 | 77 | 86 | 88 => {}
+        24 | 41 | 56 | 58 | 63 | 64 | 65 | 73 | 74 | 77 | 88 => {}
         _ => *movie.unsupported.entry(code).or_default() += 1,
     }
     Ok(())
