@@ -6,14 +6,14 @@ mod saves;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 use playback::Playback;
-use rp_core::{Input, KeyEffect, Machine};
+use rp_core::{Input, KeyEffect, Machine, meter};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -21,6 +21,7 @@ const MAX_FILE: u64 = 256 * 1024 * 1024;
 
 const USAGE: &str = "Usage:
   rustplayer <game>                        play a game
+  rustplayer speed <game> <report.txt>     play a game and write down what takes time
   rustplayer info <game.swf>               show what a Flash file contains
   rustplayer shot <game> <out.png> [n] [input]
                                            save frame n as an image (default 1)
@@ -85,7 +86,8 @@ fn run() -> ExitCode {
             Ok(frames) => sound(path, out, frames, rest.first().copied()),
             _ => Err("the number of frames must be 0 or more".into()),
         },
-        [path] if !path.starts_with('-') => play(path),
+        ["speed", path, report] => Watch::new(report).and_then(|w| play(path, Some(w))),
+        [path] if !path.starts_with('-') => play(path, None),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -120,7 +122,7 @@ fn load(data: &[u8], path: &str, saves: BTreeMap<String, Vec<u8>>) -> Result<Box
     }
 }
 
-fn play(path: &str) -> Result<()> {
+fn play(path: &str, mut watch: Option<Watch>) -> Result<()> {
     let data = read(path)?;
     let folder = saves::Folder::new(path, &data);
     let mut machine = load(&data, path, folder.read())?;
@@ -140,12 +142,20 @@ fn play(path: &str) -> Result<()> {
     });
     let mut retry = None;
     let mut next = Instant::now();
+    let mut catch_up = CatchUp::default();
     let mut input = Input::default();
     while window.is_open() && !window.is_key_down(Key::Escape) {
         read_input(&window, &mut input);
         let now = Instant::now();
         if now >= next {
-            machine.run_frame(&input)?;
+            let frame = Duration::from_secs_f64(1.0 / machine.frame_rate());
+            let shown = !catch_up.should_skip(now - next, frame);
+            if shown {
+                machine.run_frame(&input)?;
+            } else {
+                machine.skip_frame(&input)?;
+                catch_up.skipped(now.elapsed(), frame);
+            }
             input = Input { mouse: input.mouse, mouse_down: input.mouse_down, ..Input::default() };
             if speaker.as_ref().is_some_and(audio::Speaker::is_lost) {
                 speaker = None;
@@ -160,9 +170,17 @@ fn play(path: &str) -> Result<()> {
                 println!("{line}");
             }
             folder.write(machine.saves(false));
-            window.update_with_buffer(machine.framebuffer(), width, height)?;
+            if shown {
+                let _span = meter::part("show the picture in the window");
+                window.update_with_buffer(machine.framebuffer(), width, height)?;
+            } else {
+                window.update();
+            }
+            if let Some(watch) = &mut watch {
+                watch.frame(shown, now.elapsed(), machine.frame_rate())?;
+            }
             // Keep a steady pace, but do not rush to catch up after a stall.
-            next = (next + Duration::from_secs_f64(1.0 / machine.frame_rate())).max(now);
+            next = (next + frame).max(now.checked_sub(frame * 3).unwrap_or(now));
         } else {
             // Wake up often enough that no key press or click is missed.
             std::thread::sleep((next - now).min(Duration::from_millis(4)));
@@ -171,6 +189,84 @@ fn play(path: &str) -> Result<()> {
     }
     folder.write(machine.saves(true));
     Ok(())
+}
+
+/// Leaves out drawing some frames when that lets the game keep its speed.
+#[derive(Default)]
+struct CatchUp {
+    in_a_row: u32,
+    /// Frames to go before trying again, after it did not help.
+    pause: u32,
+}
+
+impl CatchUp {
+    fn should_skip(&mut self, behind: Duration, frame: Duration) -> bool {
+        self.pause = self.pause.saturating_sub(1);
+        let skip = behind >= frame && self.in_a_row < 2 && self.pause == 0;
+        if !skip {
+            self.in_a_row = 0;
+        }
+        skip
+    }
+
+    fn skipped(&mut self, took: Duration, frame: Duration) {
+        self.in_a_row += 1;
+        // The scripts alone are too slow, so fewer pictures gain nothing.
+        if took > frame.mul_f64(0.7) {
+            self.pause = 30;
+        }
+    }
+}
+
+/// Writes a report about every ten seconds of play.
+struct Watch {
+    file: File,
+    start: Instant,
+    since: Instant,
+    frames: u32,
+    shown: u32,
+    busy: Duration,
+    slowest: Duration,
+}
+
+impl Watch {
+    fn new(path: &str) -> Result<Self> {
+        meter::start();
+        let now = Instant::now();
+        let zero = Duration::ZERO;
+        let file = File::create(path)?;
+        Ok(Self { file, start: now, since: now, frames: 0, shown: 0, busy: zero, slowest: zero })
+    }
+
+    fn frame(&mut self, shown: bool, busy: Duration, rate: f64) -> Result<()> {
+        self.frames += 1;
+        self.shown += shown as u32;
+        self.busy += busy;
+        self.slowest = self.slowest.max(busy);
+        let passed = self.since.elapsed().as_secs_f64();
+        if passed < 10.0 {
+            return Ok(());
+        }
+        let frames = self.frames as f64;
+        let each = |time: Duration| time.as_secs_f64() * 1000.0 / frames;
+        writeln!(
+            self.file,
+            "Second {:.0}: {:.1} of {rate:.0} frames a second, {:.1} shown, {:.1} ms each, slowest {:.0} ms",
+            self.start.elapsed().as_secs_f64(),
+            frames / passed,
+            self.shown as f64 / passed,
+            each(self.busy),
+            self.slowest.as_secs_f64() * 1000.0,
+        )?;
+        for entry in meter::take().iter().take(45) {
+            let calls = entry.count as f64 / frames;
+            writeln!(self.file, "{:9.3} ms {calls:9.1} x  {}", each(entry.time), entry.name)?;
+        }
+        writeln!(self.file)?;
+        (self.since, self.frames, self.shown) = (Instant::now(), 0, 0);
+        (self.busy, self.slowest) = (Duration::ZERO, Duration::ZERO);
+        Ok(())
+    }
 }
 
 fn open_speaker(machine: &mut dyn Machine) -> Result<Option<audio::Speaker>> {

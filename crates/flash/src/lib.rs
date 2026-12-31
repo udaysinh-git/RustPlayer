@@ -21,7 +21,7 @@ mod time;
 use std::time::{Duration, Instant};
 
 use rp_avm2::{Res, Vm, builtins};
-use rp_core::{Error, Input, Machine, Result};
+use rp_core::{Error, Input, Machine, Result, meter};
 use rp_swf::{ColorTransform, Matrix, Movie};
 use stage::{Id, Kind, Player, host, player};
 use tiny_skia::{
@@ -130,11 +130,13 @@ impl Flash {
         self.vm.deadline = Some(Instant::now() + TIME_LIMIT);
         let result = self.step(input);
         result.map_err(|e| Error::new(self.vm.describe(e)))?;
+        let _span = meter::part("clean up memory");
         stage::collect(&mut self.vm);
         Ok(())
     }
 
     fn step(&mut self, input: &Input) -> Res<()> {
+        let _span = meter::part("events, timelines and sound");
         let vm = &mut self.vm;
         input::handle(vm, input)?;
         stage::run_frame(vm)?;
@@ -144,6 +146,7 @@ impl Flash {
     }
 
     fn draw(&mut self) {
+        let _span = meter::part("draw: everything else");
         let player = player(&self.vm);
         let [r, g, b, _] = player.background;
         self.canvas.fill(Color::from_rgba8(r, g, b, 255));
@@ -180,6 +183,10 @@ impl Machine for Flash {
         self.run_scripts(input)?;
         self.draw();
         Ok(())
+    }
+
+    fn skip_frame(&mut self, input: &Input) -> Result<()> {
+        self.run_scripts(input)
     }
 
     fn handle_input(&mut self, input: &Input) -> Result<()> {
@@ -241,6 +248,7 @@ fn draw(
             let base = inside.pre_concat(to_stage.invert().unwrap_or_default());
             let above = player.node(shape).parent.map(|p| player.world(p)).unwrap_or_default();
             let place = base.pre_concat(shapes::transform(above));
+            let _span = meter::part("draw: masks");
             make_mask(player, shape, canvas, place, mask)
         }
         None => None,
@@ -288,12 +296,15 @@ fn draw_layer(
     };
     let inside = view.post_translate(-left, -top);
     draw_inside(player, id, &mut layer, inside, ColorTransform::default(), None);
-    for filter in list {
-        filters::apply(&mut layer, filter, zoom, zoom);
-    }
+    let _span = meter::part("draw: filters and blending");
+    let mut kept = player.node(id).painted.borrow_mut();
+    let layer = if list.is_empty() { &layer } else { filters::apply_all(&mut kept, layer, list, zoom) };
+    let tinted;
+    let mut layer = layer;
     let mut opacity = color.multiply[3].clamp(0.0, 1.0);
     if color.multiply[..3] != [1.0; 3] || color.add != [0.0; 4] {
-        layer = bitmap::tint(&layer, color);
+        tinted = bitmap::tint(layer, color);
+        layer = &tinted;
         opacity = 1.0;
     }
     let paint = PixmapPaint { blend_mode: mode, opacity, ..PixmapPaint::default() };
@@ -346,6 +357,7 @@ pub(crate) fn draw_inside(
             layer = None;
         }
         if let Some(to) = next.clip_depth {
+            let _span = meter::part("draw: masks");
             layer = Some((to, make_mask(player, *child, canvas, view, mask)));
             continue;
         }
@@ -362,6 +374,7 @@ fn draw_picture(
     color: ColorTransform,
     mask: Option<&Mask>,
 ) {
+    let _span = meter::part("draw: pictures");
     let quality = if smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
     let place = view.pre_scale(TWIPS, TWIPS);
     let mut paint = PixmapPaint { quality, ..PixmapPaint::default() };
@@ -382,6 +395,7 @@ fn draw_text(
     color: ColorTransform,
     mask: Option<&Mask>,
 ) {
+    let _span = meter::part("draw: text");
     if let Some(frame) = text.frame() {
         frame.draw(canvas, view, color, mask);
     }

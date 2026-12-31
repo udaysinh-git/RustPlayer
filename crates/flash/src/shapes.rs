@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use rp_core::meter;
 use rp_swf::{Cap, ColorTransform, Edge, Fill, Gradient, Join, Layer, Matrix, Point, Shape, Spread};
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Path,
@@ -168,6 +169,12 @@ impl Drawing {
             {
                 continue;
             }
+            let _span = meter::part(match (&part.stroke, &part.fill) {
+                (Some(_), _) => "draw: outlines",
+                (_, Paint::Solid(_)) => "draw: plain areas",
+                (_, Paint::Gradient(_)) => "draw: gradients",
+                (_, Paint::Bitmap { .. }) => "draw: areas filled with pictures",
+            });
             let surface = match &part.fill {
                 Paint::Bitmap { picture, .. } => Some(picture.borrow()),
                 _ => None,

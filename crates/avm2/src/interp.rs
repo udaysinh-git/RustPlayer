@@ -1,13 +1,14 @@
 //! Decodes and runs bytecode.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use crate::abc::{Exception, Reader, Trait, TraitKind};
 use crate::builtins::xml;
-use crate::value::{HashMap, Key, Str, Value, wrap_i32};
+use crate::value::{HashMap, Key, Obj, Str, Value, wrap_i32};
 use crate::vm::{
-    Code, Func, Kind, Native, PUBLIC, Prop, PropName, Res, Scope, Throw, Unit, Vm, pool,
+    Code, Func, Kind, NONE, Native, PUBLIC, Prop, PropName, Res, Scope, Throw, Unit, Vm, pool,
 };
 
 pub struct Decoded {
@@ -18,6 +19,7 @@ pub struct Decoded {
     /// Exceptions with `target` as an instruction number.
     exceptions: Vec<Exception>,
     catch_traits: Vec<Vec<Trait>>,
+    sites: Vec<Site>,
     locals: usize,
     traits: Vec<Trait>,
 }
@@ -27,6 +29,36 @@ struct Op {
     code: u8,
     a: u32,
     b: u32,
+    /// Its place in `sites`, or `NONE`.
+    site: u32,
+}
+
+/// An instruction that looks up a name. Each one remembers what it found, as
+/// the same code mostly deals with the same kinds of objects.
+struct Site {
+    name: PropName,
+    found: RefCell<Option<Found>>,
+}
+
+/// Where a scope chain had a name.
+struct Found {
+    /// Nothing was added to any table since.
+    tables: u32,
+    saved: Rc<Vec<Scope>>,
+    /// Tables of the scopes that the function itself opened.
+    local: [u32; MAX_LOCAL],
+    count: usize,
+    place: Place,
+}
+
+/// Longest list of a function's own scopes to remember.
+const MAX_LOCAL: usize = 4;
+
+#[derive(Clone, Copy)]
+enum Place {
+    Saved(usize),
+    Local(usize),
+    Global(Obj),
 }
 
 struct Frame<'a> {
@@ -61,20 +93,20 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
         loop {
             let offset = r.pos as u32;
             if let Some(&target) = at.get(&offset) {
-                ops.push(Op { code: 0x10, a: target, b: 0 });
+                ops.push(Op { code: 0x10, a: target, b: 0, site: NONE });
                 offsets.push(offset);
                 break;
             }
             if r.pos >= length {
                 // Running off the end returns nothing.
                 at.insert(offset, ops.len() as u32);
-                ops.push(Op { code: 0x47, a: 0, b: 0 });
+                ops.push(Op { code: 0x47, a: 0, b: 0, site: NONE });
                 offsets.push(offset);
                 break;
             }
             at.insert(offset, ops.len() as u32);
             let code = r.u8().map_err(bad)?;
-            let mut op = Op { code, a: 0, b: 0 };
+            let mut op = Op { code, a: 0, b: 0, site: NONE };
             match code {
                 0x0C..=0x1A => {
                     let by = r.s24().map_err(bad)?;
@@ -134,6 +166,16 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
             }
         }
     }
+    let mut sites = Vec::new();
+    for op in &mut ops {
+        let looks_up =
+            matches!(op.code, 0x46 | 0x4A | 0x4C | 0x4F | 0x5D | 0x5E | 0x60 | 0x61 | 0x66 | 0x68);
+        let name = unit.names.get(op.a as usize).filter(|_| looks_up);
+        if let Some(name) = name.and_then(|n| n.fixed.clone()) {
+            op.site = sites.len() as u32;
+            sites.push(Site { name, found: RefCell::new(None) });
+        }
+    }
     let find = |offset: u32| at.get(&offset).copied().unwrap_or(0);
     for jump in jumps {
         ops[jump].a = find(ops[jump].a);
@@ -159,6 +201,7 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
         switches,
         exceptions,
         catch_traits,
+        sites,
         locals: body.locals as usize,
         traits: body.traits.clone(),
     })
@@ -193,13 +236,12 @@ impl Vm {
         this: &Value,
         args: &[Value],
     ) -> Res<Value> {
-        let cached = unit.code.borrow().get(&method).cloned();
-        let code = match cached {
+        let kept = pool(&unit.code, method)?;
+        let code = match kept.get() {
             Some(code) => code,
             None => {
-                let code = Rc::new(decode(unit, method).map_err(Throw::Fatal)?);
-                unit.code.borrow_mut().insert(method, code.clone());
-                code
+                let code = Box::new(decode(unit, method).map_err(Throw::Fatal)?);
+                kept.get_or_init(|| code)
             }
         };
         let info = pool(&unit.abc.methods, method)?;
@@ -267,7 +309,7 @@ impl Vm {
         };
         let depth = self.depth;
         let result = loop {
-            match self.execute(&mut frame, &code) {
+            match self.execute(&mut frame, code) {
                 Ok(value) if info.return_type == 0 => break Ok(value),
                 Ok(value) => break self.coerce(value, unit, info.return_type),
                 Err(Throw::Value(error)) => {
@@ -397,6 +439,53 @@ impl Vm {
 
     /// Finds the object on the scope chain that has a name.
     fn find_scope(&mut self, frame: &Frame, name: &PropName) -> Res<Option<Value>> {
+        Ok(self.search_scopes(frame, name)?.map(|(_, value)| value))
+    }
+
+    /// Like `find_scope`, but remembers the answer.
+    fn find_at(&mut self, frame: &Frame, site: &Site) -> Res<Option<Value>> {
+        if let Some(found) = &*site.found.borrow()
+            && found.tables == self.next_table
+            && found.count == frame.scopes.len()
+            && Rc::ptr_eq(&found.saved, &frame.func.scope)
+            && self.tables_of(&frame.scopes) == Some(found.local)
+        {
+            return Ok(Some(match found.place {
+                Place::Saved(index) => found.saved[index].value.clone(),
+                Place::Local(index) => frame.scopes[index].value.clone(),
+                Place::Global(object) => Value::Object(object),
+            }));
+        }
+        let Some((place, value)) = self.search_scopes(frame, &site.name)? else { return Ok(None) };
+        // Properties added while running can go away again.
+        let lasting = matches!(place, Place::Global(_)) || self.has_trait(&value, &site.name);
+        if lasting
+            && !frame.func.scope.iter().any(|s| s.with)
+            && let Some(local) = self.tables_of(&frame.scopes)
+        {
+            *site.found.borrow_mut() = Some(Found {
+                tables: self.next_table,
+                saved: frame.func.scope.clone(),
+                local,
+                count: frame.scopes.len(),
+                place,
+            });
+        }
+        Ok(Some(value))
+    }
+
+    /// Identifies the kinds of objects in a list of scopes, unless it has
+    /// something unusual in it.
+    fn tables_of(&self, scopes: &[Scope]) -> Option<[u32; MAX_LOCAL]> {
+        let mut tables = [0; MAX_LOCAL];
+        for (index, scope) in scopes.iter().enumerate() {
+            let object = scope.value.object().filter(|_| !scope.with)?;
+            *tables.get_mut(index)? = self.get(object).vt.id;
+        }
+        Some(tables)
+    }
+
+    fn search_scopes(&mut self, frame: &Frame, name: &PropName) -> Res<Option<(Place, Value)>> {
         let saved = frame.func.scope.clone();
         let count = saved.len() + frame.scopes.len();
         for (index, scope) in saved.iter().chain(&frame.scopes).rev().enumerate() {
@@ -411,18 +500,43 @@ impl Vm {
                 self.has_trait(&scope.value, name)
             };
             if found {
-                return Ok(Some(scope.value.clone()));
+                let at = count - 1 - index;
+                let place = match at.checked_sub(saved.len()) {
+                    Some(at) => Place::Local(at),
+                    None => Place::Saved(at),
+                };
+                return Ok(Some((place, scope.value.clone())));
             }
         }
-        Ok(self.find_global(frame.unit.domain, name)?.map(Value::Object))
+        let global = self.find_global(frame.unit.domain, name)?;
+        Ok(global.map(|o| (Place::Global(o), Value::Object(o))))
     }
 
     fn find_strict(&mut self, frame: &Frame, name: &PropName) -> Res<Value> {
-        if let Some(value) = self.find_scope(frame, name)? {
-            return Ok(value);
+        match self.find_scope(frame, name)? {
+            Some(value) => Ok(value),
+            None => Err(self.undefined(name)),
         }
+    }
+
+    fn undefined(&mut self, name: &PropName) -> Throw {
         let message = format!("Variable {} is not defined.", name.text());
-        Err(self.error("ReferenceError", 1065, &message))
+        self.error("ReferenceError", 1065, &message)
+    }
+
+    /// Moves arguments off the stack, into memory that is used again.
+    fn take_args(&mut self, frame: &mut Frame, count: u32) -> Vec<Value> {
+        let mut args = self.spare_values.pop().unwrap_or_default();
+        let from = frame.stack.len().saturating_sub(count as usize);
+        args.extend(frame.stack.drain(from..));
+        args
+    }
+
+    fn give_back(&mut self, mut args: Vec<Value>) {
+        if self.spare_values.len() < 256 {
+            args.clear();
+            self.spare_values.push(args);
+        }
     }
 
     fn super_property(&mut self, frame: &Frame, this: &Value, name: &PropName) -> Res<Option<(Rc<crate::vm::VTable>, Prop)>> {
@@ -478,6 +592,22 @@ impl Vm {
     fn compare(&mut self, frame: &mut Frame, code: u8) -> Res<bool> {
         let b = frame.pop();
         let a = frame.pop();
+        if a.is_number() && b.is_number() {
+            let (a, b) = (plain_number(&a), plain_number(&b));
+            let (result, negated) = match code {
+                0x13 | 0x19 | 0xAB | 0xAC => (a == b, false),
+                0x14 | 0x1A => (a == b, true),
+                0x15 | 0xAD => (a < b, false),
+                0x0C => (a < b, true),
+                0x17 | 0xAF => (a > b, false),
+                0x0E => (a > b, true),
+                0x16 | 0xAE => (a <= b, false),
+                0x0D => (a <= b, true),
+                0x18 | 0xB0 => (a >= b, false),
+                _ => (a >= b, true),
+            };
+            return Ok(result != negated);
+        }
         // Comparisons with NaN are neither true nor false, so the negated
         // jumps are different from the opposite comparison.
         Ok(match code {
@@ -516,6 +646,7 @@ impl Vm {
         loop {
             let op = code.ops[f.pc];
             f.pc += 1;
+            let site = code.sites.get(op.site as usize);
             match op.code {
                 0x78 => {
                     let value = f.stack.last().cloned().unwrap_or_default();
@@ -739,17 +870,19 @@ impl Vm {
                     f.push(function);
                 }
                 0x41 => {
-                    let args = f.pop_many(op.a);
+                    let args = self.take_args(f, op.a);
                     let this = f.pop();
                     let callee = f.pop();
                     let this = if this.is_nothing() { f.global() } else { this };
                     let result = self.call_value(&callee, &this, &args)?;
+                    self.give_back(args);
                     f.push(result);
                 }
                 0x42 => {
-                    let args = f.pop_many(op.a);
+                    let args = self.take_args(f, op.a);
                     let callee = f.pop();
                     let result = self.construct_value(&callee, &args)?;
+                    self.give_back(args);
                     f.push(result);
                 }
                 0x43 => {
@@ -782,6 +915,16 @@ impl Vm {
                 }
                 0x4E => drop(self.call_super(f, op)?),
                 0x46 | 0x4C | 0x4F => {
+                    if let Some(site) = site.filter(|_| op.code != 0x4C) {
+                        let args = self.take_args(f, op.b);
+                        let target = f.pop();
+                        let result = self.call_property(&target, &site.name, &args)?;
+                        self.give_back(args);
+                        if op.code == 0x46 {
+                            f.push(result);
+                        }
+                        continue;
+                    }
                     let args = f.pop_many(op.b);
                     let key = self.dictionary_key(f, op.a, 0);
                     let name = match key {
@@ -796,7 +939,7 @@ impl Vm {
                         let function = self.get_property(&target, &name)?;
                         self.call_value(&function, &Value::Null, &args)?
                     } else {
-                        self.call_named(f, op.a, &target, &name, &args)?
+                        self.call_property(&target, &name, &args)?
                     };
                     if op.code != 0x4F {
                         f.push(result);
@@ -805,22 +948,31 @@ impl Vm {
                 0x47 => return Ok(Value::Undefined),
                 0x48 => return Ok(f.pop()),
                 0x49 => {
-                    let args = f.pop_many(op.a);
+                    let args = self.take_args(f, op.a);
                     let this = f.pop();
                     if let Some(base) = f.func.class.and_then(|c| self.class(c).base) {
                         self.construct_on(base, &this, &args)?;
                     }
+                    self.give_back(args);
                 }
                 0x4A => {
-                    let args = f.pop_many(op.b);
-                    let name = self.name(f, op.a)?;
+                    let args = self.take_args(f, op.b);
+                    let made;
+                    let name = match site {
+                        Some(site) => &site.name,
+                        None => {
+                            made = self.name(f, op.a)?;
+                            &made
+                        }
+                    };
                     let target = f.pop();
-                    let callee = self.get_property(&target, &name)?;
+                    let callee = self.get_property(&target, name)?;
                     if !self.is_callable(&callee) {
                         let message = format!("{} is not a constructor.", name.text());
                         return Err(self.type_error(1115, &message));
                     }
                     let result = self.construct_value(&callee, &args)?;
+                    self.give_back(args);
                     f.push(result);
                 }
                 0x53 => {
@@ -886,6 +1038,15 @@ impl Vm {
                 }
 
                 0x5D | 0x5E => {
+                    if let Some(site) = site {
+                        let found = match self.find_at(f, site)? {
+                            Some(found) => found,
+                            None if op.code == 0x5D => return Err(self.undefined(&site.name)),
+                            None => f.global(),
+                        };
+                        f.push(found);
+                        continue;
+                    }
                     let name = self.name(f, op.a)?;
                     let found = if op.code == 0x5D {
                         self.find_strict(f, &name)?
@@ -901,29 +1062,28 @@ impl Vm {
                     f.push(global.map_or(Value::Undefined, Value::Object));
                 }
                 0x60 => {
-                    let unit = f.unit;
-                    let name = pool(&unit.names, op.a)?.fixed.as_ref();
-                    let Some(name) = name else {
+                    let Some(site) = site else {
                         return Err(Throw::Fatal("a script looks up an incomplete name".into()));
                     };
-                    let target = self.find_strict(f, name)?;
-                    let value = self.get_property(&target, name)?;
+                    let Some(target) = self.find_at(f, site)? else {
+                        return Err(self.undefined(&site.name));
+                    };
+                    let value = self.get_property(&target, &site.name)?;
                     f.push(value);
                 }
                 0x61 | 0x68 => {
                     let value = f.pop();
+                    if let Some(site) = site {
+                        let target = f.pop();
+                        self.write(&target, &site.name, value, op.code == 0x68)?;
+                        continue;
+                    }
                     let key = self.dictionary_key(f, op.a, 0);
                     if let Some(key) = key {
                         f.pop();
                         if let Value::Object(target) = f.pop() {
                             self.get_mut(target).table_mut().set(key, value);
                         }
-                        continue;
-                    }
-                    let unit = f.unit;
-                    if let Some(name) = &pool(&unit.names, op.a)?.fixed {
-                        let target = f.pop();
-                        self.write(&target, name, value, op.code == 0x68)?;
                         continue;
                     }
                     if let Some((target, index)) = self.fast_index(f, op.a)
@@ -962,10 +1122,9 @@ impl Vm {
                     f.push(value.unwrap_or_default());
                 }
                 0x66 => {
-                    let unit = f.unit;
-                    if let Some(name) = &pool(&unit.names, op.a)?.fixed {
+                    if let Some(site) = site {
                         let target = f.pop();
-                        let value = self.get_property(&target, name)?;
+                        let value = self.get_property(&target, &site.name)?;
                         f.push(value);
                         continue;
                     }
@@ -1101,10 +1260,12 @@ impl Vm {
                 0x86 | 0xB2 => {
                     // Checking a type by name must run the script defining it.
                     let unit = f.unit;
-                    if let Some(name) = &pool(&unit.names, op.a)?.fixed
+                    let name = pool(&unit.names, op.a)?;
+                    if let Some(fixed) = &name.fixed
                         && op.a != 0
+                        && !name.is_resolved()
                     {
-                        self.find_scope(f, name)?;
+                        self.find_scope(f, fixed)?;
                     }
                     let kind = self.resolve_kind(f.unit, op.a)?;
                     let value = f.pop();
@@ -1251,22 +1412,6 @@ impl Vm {
 
     fn write(&mut self, target: &Value, name: &PropName, value: Value, init: bool) -> Res<()> {
         if init { self.init_property(target, name, value) } else { self.set_property(target, name, value) }
-    }
-
-    /// Calls a method using the pool's copy of the name, whose lookup is cached.
-    fn call_named(
-        &mut self,
-        f: &Frame,
-        index: u32,
-        target: &Value,
-        name: &PropName,
-        args: &[Value],
-    ) -> Res<Value> {
-        let unit = f.unit;
-        match unit.names.get(index as usize).and_then(|n| n.fixed.as_ref()) {
-            Some(fixed) => self.call_property(target, fixed, args),
-            None => self.call_property(target, name, args),
-        }
     }
 
     /// Recognises `object[whole number]` so arrays avoid the general path.
@@ -1466,6 +1611,17 @@ impl Vm {
     }
 
     pub fn equals(&mut self, a: &Value, b: &Value) -> Res<bool> {
+        match (a, b) {
+            (Value::Object(a), Value::Object(b)) if a == b => return Ok(true),
+            (Value::Object(_), Value::Null) | (Value::Null, Value::Object(_)) => {
+                let object = a.object().or(b.object());
+                let native = object.map(|o| &self.get(o).native);
+                if !matches!(native, Some(Native::Xml(_) | Native::XmlList(_))) {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
         if xml::is_xml(self, a) || xml::is_xml(self, b) {
             return xml::equals(self, a, b);
         }
