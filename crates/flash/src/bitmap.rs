@@ -25,7 +25,7 @@ pub type Picture = Arc<Shared>;
 pub struct Shared(RwLock<Surface>);
 
 impl Shared {
-    fn new(surface: Surface) -> Picture {
+    fn with(surface: Surface) -> Picture {
         Arc::new(Self(RwLock::new(surface)))
     }
 
@@ -65,7 +65,7 @@ impl Surface {
         let size = IntSize::from_wh(image.width as u32, image.height as u32)?;
         let transparent = image.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
         let pixels = Arc::new(Pixmap::from_vec(image.pixels, size)?);
-        Some(Shared::new(Self { pixels, transparent, disposed: false }))
+        Some(Shared::with(Self { pixels, transparent, disposed: false }))
     }
 
     fn blank(width: u32, height: u32, transparent: bool, color: Rgba) -> Option<Self> {
@@ -291,7 +291,7 @@ fn init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
             transparent: source.transparent,
             disposed: false,
         };
-        vm.get_mut(*object).native = Native::Shared(Rc::new(Shared::new(copy)));
+        vm.get_mut(*object).native = Native::Shared(Rc::new(Shared::with(copy)));
         return Ok(Value::Undefined);
     }
     let (width, height) = (int_arg(vm, args, 0, 0)?, int_arg(vm, args, 1, 0)?);
@@ -307,7 +307,7 @@ fn init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let Some(surface) = surface else {
         return Err(vm.error("ArgumentError", 2015, "Invalid BitmapData."));
     };
-    vm.get_mut(*object).native = Native::Shared(Rc::new(Shared::new(surface)));
+    vm.get_mut(*object).native = Native::Shared(Rc::new(Shared::with(surface)));
     Ok(Value::Undefined)
 }
 
@@ -839,7 +839,7 @@ fn compare(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
         return Ok(Value::Int(0));
     }
     let surface = Surface { pixels: Arc::new(result), transparent: true, disposed: false };
-    Ok(wrap(vm, Shared::new(surface)))
+    Ok(wrap(vm, Shared::with(surface)))
 }
 
 pub fn register(vm: &mut Vm) {
@@ -865,7 +865,7 @@ pub fn register(vm: &mut Vm) {
                 let old = picture.borrow();
                 Surface { pixels: old.pixels.clone(), transparent: old.transparent, disposed: false }
             };
-            Ok(wrap(vm, Shared::new(copy)))
+            Ok(wrap(vm, Shared::with(copy)))
         })
         .method("dispose", |vm, t, _| {
             if let Some(picture) = picture_of(vm, t)

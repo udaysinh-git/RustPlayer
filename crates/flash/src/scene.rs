@@ -153,7 +153,7 @@ impl rp_core::Scene for Scene {
         thread::scope(|scope| {
             for _ in 1..threads {
                 // This thread does all of the work if there can be no others.
-                let _ = thread::Builder::new().stack_size(STACK).spawn_scoped(scope, &work);
+                let _ = thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work);
             }
             work();
         });

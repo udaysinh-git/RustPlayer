@@ -516,10 +516,10 @@ mod tests {
     #[test]
     fn filters_run_again_after_a_change() {
         let mut kept = None;
-        let mut layer = Pixmap::new(9, 9).unwrap();
+        let mut layer = Arc::new(Pixmap::new(9, 9).unwrap());
         let filters = [Filter::Blur { x: 3.0, y: 3.0, quality: 1 }];
         assert_eq!(apply_all(&mut kept, layer.clone(), &filters, 1.0).data()[160], 0);
-        layer.data_mut()[160..164].fill(255);
+        Arc::make_mut(&mut layer).data_mut()[160..164].fill(255);
         let blurred = apply_all(&mut kept, layer.clone(), &filters, 1.0).data()[160];
         assert!(blurred > 0 && blurred < 255);
         assert_eq!(apply_all(&mut kept, layer.clone(), &filters, 1.0).data()[160], blurred);
