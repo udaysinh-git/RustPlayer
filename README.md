@@ -41,14 +41,14 @@ CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares thei
 
 ### Making games
 
-RustPlayer Studio is for making Flash games. Today it is a code editor that checks your ActionScript 3 while you type and plays the game when you press Ctrl+Enter. Errors, also those from a running game, lead to their line. Drop pictures, sounds, fonts and data files on the window, then click one to use it in your code. Drawing and animating come next; [the plan](docs/studio.md) has the order.
+RustPlayer Studio is for making Flash games. Today it is a code editor that checks your ActionScript 3 while you type and plays the game when you press Ctrl+Enter. Errors, also those from a running game, lead to their line. Drop pictures, sounds, fonts and data files on the window, then click one to use it in your code. Draw what is on the stage, or give a drawing a name such as Ship and write `new Ship()`. Animation comes next; [the plan](docs/studio.md) has the order.
 
 ![The studio with the code of an example game](docs/studio.png)
 
 - [x] Compile ActionScript 3 into a SWF file (`rustplayer build`)
 - [x] Studio window with a code editor and a play button (`rustplayer-studio`)
 - [x] Pictures, sounds and fonts (PNG, JPEG, MP3, WAV, TTF, OTF)
-- [ ] Drawing
+- [x] Drawing with shapes, a pencil and a pen
 - [ ] Timeline, symbols and tweens
 - [ ] Export as a program that runs without RustPlayer
 

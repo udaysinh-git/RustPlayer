@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rp-flash.workspace = true
 rp-project.workspace = true
 rfd = "0.18"
 

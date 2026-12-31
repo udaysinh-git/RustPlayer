@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
 use eframe::egui::{self, Align, Color32, FontId, Frame, Margin, Rect, TextBuffer, TextEdit, TextStyle, pos2, vec2};
 
+use crate::board::{Board, Stage};
 use crate::{code, theme};
 
 /// Files save themselves this long after the last change.
@@ -24,6 +25,8 @@ pub struct Document {
     /// Line and column to show next.
     target: Option<(usize, usize)>,
     colors: Option<(String, LayoutJob)>,
+    /// Set for drawings, whose text is not shown.
+    board: Option<Board>,
 }
 
 fn stamp(path: &Path) -> Option<SystemTime> {
@@ -51,6 +54,7 @@ impl Document {
             has_conflict: false,
             target: None,
             colors: None,
+            board: Board::is_for(path).then(Board::default),
         })
     }
 
@@ -65,6 +69,18 @@ impl Document {
     pub fn set_text(&mut self, text: String) {
         self.text = text;
         self.changed = Some(Instant::now());
+    }
+
+    pub fn is_drawing(&self) -> bool {
+        self.board.is_some()
+    }
+
+    /// Shows the drawing. `stage` is what it is part of, if it is not a symbol.
+    pub fn show_drawing(&mut self, ui: &mut egui::Ui, stage: Option<Stage>) {
+        let Some(board) = &mut self.board else { return };
+        if let Some(text) = board.show(ui, &self.text, stage) {
+            self.set_text(text);
+        }
     }
 
     pub fn is_changed(&self) -> bool {
@@ -106,8 +122,9 @@ impl Document {
     }
 
     pub fn take_theirs(&mut self) -> Result<(), String> {
-        let path = self.path.clone();
-        *self = Self::open(&path)?;
+        let new = Self::open(&self.path)?;
+        // Keep the tool, the colours and what can be undone.
+        *self = Self { board: self.board.take(), ..new };
         Ok(())
     }
 

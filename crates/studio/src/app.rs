@@ -9,6 +9,7 @@ use eframe::egui::{
 };
 use rp_project::{EXTENSION, Failure, Game, Problem, Project, Template};
 
+use crate::board::Stage;
 use crate::document::{Document, PAUSE};
 use crate::player::Player;
 use crate::{recent, theme};
@@ -50,6 +51,7 @@ pub struct Studio {
     sources: Vec<PathBuf>,
     /// Pictures, sounds and the like.
     assets: Vec<PathBuf>,
+    drawings: Vec<PathBuf>,
     documents: Vec<Document>,
     current: usize,
     /// The folder that names in messages from the player start at.
@@ -67,6 +69,10 @@ pub struct Studio {
     notice: Option<String>,
     /// The name of a class being added.
     new_class: Option<String>,
+    /// The name of a drawing being added.
+    new_drawing: Option<String>,
+    /// Size and colour of the stage, from the last build.
+    stage: Stage,
     start: Start,
     title: String,
     had_focus: bool,
@@ -79,12 +85,25 @@ fn place_in(line: &str, root: &Path) -> Option<Place> {
     (file.ends_with(".as") && path.is_file()).then_some((path, line.parse().ok()?, 1))
 }
 
+/// A field for the name of something new. Returns the name once it is there, or
+/// nothing in it if it is not wanted anymore.
+fn name_field(ui: &mut Ui, name: &mut String, hint: &str) -> Option<String> {
+    let field = ui.add(TextEdit::singleline(name).hint_text(hint));
+    if !field.lost_focus() {
+        field.request_focus();
+        return None;
+    }
+    let is_wanted = ui.input(|i| i.key_pressed(Key::Enter));
+    Some(if is_wanted { name.trim().to_string() } else { String::new() })
+}
+
 impl Studio {
     pub fn new(path: Option<PathBuf>) -> Self {
         let mut studio = Self {
             project: None,
             sources: Vec::new(),
             assets: Vec::new(),
+            drawings: Vec::new(),
             documents: Vec::new(),
             current: 0,
             root: PathBuf::new(),
@@ -97,6 +116,8 @@ impl Studio {
             player: None,
             notice: None,
             new_class: None,
+            new_drawing: None,
+            stage: Stage::default(),
             start: Start { name: "My game".into(), template: Template::Empty, recent: recent::list() },
             title: String::new(),
             had_focus: true,
@@ -118,6 +139,7 @@ impl Studio {
                 recent::add(&std::path::absolute(path).unwrap_or_else(|_| path.into()));
                 self.sources = project.sources();
                 self.assets = project.assets();
+                self.drawings = project.drawings();
                 let main = project.main.clone();
                 self.project = Some(project);
                 self.show_file(&main, None);
@@ -138,6 +160,9 @@ impl Studio {
         self.documents.clear();
         self.sources.clear();
         self.assets.clear();
+        self.drawings.clear();
+        self.new_drawing = None;
+        self.stage = Stage::default();
         self.problems.clear();
         self.output.clear();
         self.obstacle = None;
@@ -192,7 +217,7 @@ impl Studio {
 
     /// Gives the class in the open file a name for a picture or sound.
     fn use_asset(&mut self, asset: &Path) {
-        let Some(document) = self.documents.get_mut(self.current) else {
+        let Some(document) = self.documents.get_mut(self.current).filter(|d| !d.is_drawing()) else {
             self.notice = Some("Open the class that should use this file first.".into());
             return;
         };
@@ -248,6 +273,7 @@ impl Studio {
         match result {
             Ok(game) => {
                 self.root = game.root;
+                self.stage = Stage { width: game.width as f32, height: game.height as f32, color: game.background };
                 if plays {
                     self.start_game(&game.swf, context);
                 }
@@ -320,6 +346,7 @@ impl Studio {
             if let Some(project) = &self.project {
                 self.sources = project.sources();
                 self.assets = project.assets();
+                self.drawings = project.drawings();
                 // A picture may look different now.
                 self.is_outdated |= !self.assets.is_empty();
             }
@@ -481,6 +508,8 @@ impl Studio {
                 ui.add_space(8.0);
                 self.class_adder(ui);
                 ui.add_space(16.0);
+                self.drawing_list(ui, &mut chosen);
+                ui.add_space(16.0);
                 ui.label(RichText::new("Pictures and sounds").color(theme::QUIET));
                 for path in &self.assets {
                     let row = ui.selectable_label(false, self.name_of(path));
@@ -504,6 +533,57 @@ impl Studio {
         }
     }
 
+    fn drawing_list(&mut self, ui: &mut Ui, chosen: &mut Option<PathBuf>) {
+        let Some(project) = &self.project else { return };
+        ui.label(RichText::new("Drawings").color(theme::QUIET));
+        let stage = project.stage();
+        let is_open = |path: &Path| self.documents.get(self.current).is_some_and(|d| d.path == path);
+        let row = ui.selectable_label(is_open(&stage), "Stage");
+        if row.on_hover_text("What is on screen when the game starts").clicked() {
+            if stage.is_file() {
+                *chosen = Some(stage.clone());
+            } else {
+                let name = stage.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                self.add_drawing(&name);
+                return;
+            }
+        }
+        for path in self.drawings.iter().filter(|path| **path != stage) {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            let is_bad = self.problems.iter().any(|(_, file)| file == path);
+            let text = RichText::new(&*name).color(if is_bad { theme::BAD } else { theme::TEXT });
+            let row = ui.selectable_label(is_open(path), text);
+            if row.on_hover_text(format!("In code: addChild(new {name}())")).clicked() {
+                *chosen = Some(path.clone());
+            }
+        }
+        ui.add_space(8.0);
+        let Some(name) = &mut self.new_drawing else {
+            if ui.button("New drawing").clicked() {
+                self.new_drawing = Some(String::new());
+            }
+            return;
+        };
+        if let Some(name) = name_field(ui, name, "Name, such as Ship") {
+            self.new_drawing = None;
+            if !name.is_empty() {
+                self.add_drawing(&name);
+            }
+        }
+    }
+
+    fn add_drawing(&mut self, name: &str) {
+        let Some(project) = &self.project else { return };
+        match project.add_drawing(name) {
+            Ok(path) => {
+                self.drawings = project.drawings();
+                self.show_file(&path, None);
+                self.is_outdated = true;
+            }
+            Err(error) => self.notice = Some(format!("Cannot add {name}: {error}")),
+        }
+    }
+
     fn class_adder(&mut self, ui: &mut Ui) {
         let Some(name) = &mut self.new_class else {
             if ui.button("New class").clicked() {
@@ -511,14 +591,9 @@ impl Studio {
             }
             return;
         };
-        let field = ui.add(TextEdit::singleline(name).hint_text("Name, such as Player"));
-        if !field.lost_focus() {
-            field.request_focus();
-            return;
-        }
-        let wanted = ui.input(|i| i.key_pressed(Key::Enter)) && !name.trim().is_empty();
-        let name = self.new_class.take().unwrap_or_default();
-        let Some(project) = self.project.as_ref().filter(|_| wanted) else { return };
+        let Some(name) = name_field(ui, name, "Name, such as Player") else { return };
+        self.new_class = None;
+        let Some(project) = self.project.as_ref().filter(|_| !name.is_empty()) else { return };
         match project.add_class(&name) {
             Ok(path) => {
                 self.sources = project.sources();
@@ -639,6 +714,11 @@ impl Studio {
             if let Some(Err(error)) = result {
                 self.notice = Some(error);
             }
+        }
+        if document.is_drawing() {
+            let is_stage = self.project.as_ref().is_some_and(|p| p.stage() == document.path);
+            document.show_drawing(ui, is_stage.then_some(self.stage));
+            return;
         }
         let marks: Vec<(usize, &str)> = self
             .problems
