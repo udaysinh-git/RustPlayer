@@ -24,6 +24,8 @@ const USAGE: &str = "Usage:
   rustplayer info <game.swf>               show what a Flash file contains
   rustplayer shot <game> <out.png> [n] [input]
                                            save frame n as an image (default 1)
+  rustplayer sound <game> <out.wav> [n] [input]
+                                           save the sound of n frames (default 1)
   rustplayer trace <game.swf> [n] [input]  run n frames and show what scripts print (default 1)
 
 The input file has mouse and keyboard steps to play back, such as: down 10 20
@@ -78,6 +80,11 @@ fn run() -> ExitCode {
             Ok(frames) if frames > 0 => shot(path, out, frames, rest.first().copied()),
             _ => Err("the frame number must be 1 or more".into()),
         },
+        ["sound", path, out] => sound(path, out, 1, None),
+        ["sound", path, out, frames, ref rest @ ..] if rest.len() < 2 => match frames.parse() {
+            Ok(frames) => sound(path, out, frames, rest.first().copied()),
+            _ => Err("the number of frames must be 0 or more".into()),
+        },
         [path] if !path.starts_with('-') => play(path),
         _ => {
             eprintln!("{USAGE}");
@@ -127,13 +134,11 @@ fn play(path: &str) -> Result<()> {
     };
     let mut window = Window::new(&format!("{name} - RustPlayer"), width, height, options)?;
     window.set_target_fps(0);
-    let speaker = match audio::Speaker::new() {
-        Ok(speaker) => Some(speaker),
-        Err(error) => {
-            eprintln!("Playing without sound: {error}");
-            None
-        }
-    };
+    let mut speaker = open_speaker(machine.as_mut()).unwrap_or_else(|error| {
+        eprintln!("Playing without sound: {error}");
+        None
+    });
+    let mut retry = None;
     let mut next = Instant::now();
     let mut input = Input::default();
     while window.is_open() && !window.is_key_down(Key::Escape) {
@@ -142,9 +147,14 @@ fn play(path: &str) -> Result<()> {
         if now >= next {
             machine.run_frame(&input)?;
             input = Input { mouse: input.mouse, mouse_down: input.mouse_down, ..Input::default() };
-            let sound = machine.audio();
-            if let Some(speaker) = &speaker {
-                speaker.push(&sound);
+            if speaker.as_ref().is_some_and(audio::Speaker::is_lost) {
+                speaker = None;
+                retry = Some(now);
+            }
+            if retry.is_some_and(|at| now >= at) {
+                // Go on with the device that is there now, or look again soon.
+                speaker = open_speaker(machine.as_mut()).unwrap_or(None);
+                retry = speaker.is_none().then(|| now + Duration::from_secs(2));
             }
             for line in machine.messages() {
                 println!("{line}");
@@ -161,6 +171,10 @@ fn play(path: &str) -> Result<()> {
     }
     folder.write(machine.saves(true));
     Ok(())
+}
+
+fn open_speaker(machine: &mut dyn Machine) -> Result<Option<audio::Speaker>> {
+    machine.sound().map(audio::Speaker::new).transpose()
 }
 
 /// Adds what happened since the last look.
@@ -221,6 +235,42 @@ fn shot(path: &str, out: &str, frames: u32, input: Option<&str>) -> Result<()> {
     let rgb: Vec<u8> =
         machine.framebuffer().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
     encoder.write_header()?.write_image_data(&rgb)?;
+    Ok(())
+}
+
+fn sound(path: &str, out: &str, frames: u32, input: Option<&str>) -> Result<()> {
+    const RATE: u32 = 44_100;
+    let mut machine = load(&read(path)?, path, BTreeMap::new())?;
+    let mut playback = read_steps(input)?;
+    let mut sound = machine.sound().ok_or("this type of game has no sound yet")?;
+    let mut data = Vec::new();
+    let mut rest = 0.0;
+    for _ in 0..frames {
+        machine.run_frame(&playback.held)?;
+        for step in playback.steps() {
+            machine.handle_input(&step)?;
+        }
+        let exact = RATE as f64 / machine.frame_rate() + rest;
+        rest = exact.fract();
+        let mut pairs = vec![[0.0; 2]; exact as usize];
+        sound.fill(&mut pairs, RATE);
+        data.extend(pairs.as_flattened().iter().flat_map(|n| ((n * 32767.0) as i16).to_le_bytes()));
+    }
+    let size = u32::try_from(data.len()).ok().filter(|n| *n < u32::MAX - 36);
+    let size = size.ok_or("this is too long for one file")?;
+    let mut file = Vec::with_capacity(data.len() + 44);
+    file.extend(b"RIFF");
+    file.extend((size + 36).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16u32.to_le_bytes());
+    // Plain samples in two channels, four bytes a pair, 16 bits each.
+    file.extend([1u16, 2].map(u16::to_le_bytes).concat());
+    file.extend([RATE, RATE * 4].map(u32::to_le_bytes).concat());
+    file.extend([4u16, 16].map(u16::to_le_bytes).concat());
+    file.extend(b"data");
+    file.extend(size.to_le_bytes());
+    file.extend(data);
+    std::fs::write(out, file)?;
     Ok(())
 }
 

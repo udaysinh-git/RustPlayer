@@ -204,8 +204,8 @@ impl Machine for Flash {
         names.into_iter().filter_map(file).collect()
     }
 
-    fn audio(&mut self) -> Vec<f32> {
-        std::mem::take(&mut host(&mut self.vm).mixer.output)
+    fn sound(&mut self) -> Option<Box<dyn rp_core::Sound>> {
+        Some(Box::new(host(&mut self.vm).mixer.output()))
     }
 
     fn messages(&mut self) -> Vec<String> {

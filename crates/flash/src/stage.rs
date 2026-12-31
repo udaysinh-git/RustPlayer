@@ -5,6 +5,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rp_avm2::vm::{ClassId, HostHooks};
 use rp_avm2::{Native, Obj, PropName, Res, Str, Throw, Value, Vm};
@@ -40,10 +41,10 @@ pub struct Library {
     /// have one for each ratio.
     drawings: RefCell<HashMap<(u16, u16), Rc<Drawing>>>,
     pictures: RefCell<HashMap<u16, Option<Picture>>>,
-    tracks: RefCell<HashMap<u16, Rc<Track>>>,
+    tracks: RefCell<HashMap<u16, Arc<Track>>>,
     /// Format of the soundtrack of the main timeline.
     stream: Option<SoundFormat>,
-    soundtrack: RefCell<Option<Rc<Track>>>,
+    soundtrack: RefCell<Option<Arc<Track>>>,
     frame_rate: f32,
     pub timeline: Rc<Frames>,
     pub symbols: HashMap<u16, String>,
@@ -87,7 +88,7 @@ impl Library {
         }
     }
 
-    pub fn track(&self, id: u16) -> Option<Rc<Track>> {
+    pub fn track(&self, id: u16) -> Option<Arc<Track>> {
         if let Some(known) = self.tracks.borrow().get(&id) {
             return Some(known.clone());
         }
@@ -100,7 +101,7 @@ impl Library {
     }
 
     /// The whole soundtrack, and the first frame that has a part of it.
-    fn soundtrack(&self) -> Option<(Rc<Track>, usize)> {
+    fn soundtrack(&self) -> Option<(Arc<Track>, usize)> {
         let format = self.stream?;
         let has = |c: &Command| matches!(c, Command::Stream(_));
         let first = self.timeline.commands.iter().position(|f| f.iter().any(has))?;
