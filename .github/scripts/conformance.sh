@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs the ActionScript 3 programs from Ruffle's test suite (MIT or Apache 2.0)
-# and compares what they print with what the real Flash Player printed.
+# Runs the ActionScript 3 programs from Ruffle's test suite and compares what
+# they print with what the real Flash Player printed. They are downloaded for the
+# check and not kept: avm2 is MIT or Apache 2.0, from_avmplus is MPL 2.0.
 # Fails if fewer pass than the number in conformance-baseline.txt.
 set -euo pipefail
 

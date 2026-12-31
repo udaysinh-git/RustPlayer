@@ -1,4 +1,5 @@
 mod audio;
+mod build;
 mod keys;
 mod playback;
 mod saves;
@@ -24,6 +25,7 @@ const MAX_FILE: u64 = 256 * 1024 * 1024;
 const USAGE: &str = "Usage:
   rustplayer <game>                        play a game
   rustplayer speed <game> <report.txt>     play a game and write down what takes time
+  rustplayer build <Main.as> <out.swf>     make a game from ActionScript 3 source
   rustplayer info <game.swf>               show what a Flash file contains
   rustplayer shot <game> <out.png> [n] [input]
                                            save frame n as an image (default 1)
@@ -73,6 +75,7 @@ fn run() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["info", path] => info(path),
+        ["build", path, out] => build::build(path).and_then(|swf| Ok(std::fs::write(out, swf)?)),
         ["trace", path] => trace(path, 1, None),
         ["trace", path, frames, ref rest @ ..] if rest.len() < 2 => match frames.parse() {
             Ok(frames) => trace(path, frames, rest.first().copied()),
