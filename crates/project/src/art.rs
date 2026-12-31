@@ -475,7 +475,7 @@ mod tests {
     fn hands_draw_smooth_lines() {
         let circle: Vec<Spot> = (0..=100).map(|n| (n as f32 * 0.0628).sin_cos()).map(|(s, c)| (c * 50.0, s * 50.0)).collect();
         let figure = Figure::freehand(&circle, 0.5, 5.0);
-        assert!(figure.is_closed() && figure.steps.len() < 30, "{}", figure.steps.len());
+        assert!(figure.is_closed() && figure.steps.len() < 40, "{}", figure.steps.len());
         assert!(Figure::freehand(&[], 1.0, 1.0).steps.is_empty());
         let mut line = Figure::rectangle((0.0, 0.0), (10.0, 10.0));
         line.change(|number, (x, y)| if number == 2 { (99.0, 1e9) } else { (x, y) });

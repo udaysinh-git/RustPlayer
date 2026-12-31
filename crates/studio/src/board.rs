@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use eframe::egui::{
-    self, Button, Color32, ColorImage, CursorIcon, DragValue, Frame, Key, Modifiers, Painter, PointerButton, Pos2,
+    Button, Color32, ColorImage, CursorIcon, DragValue, Frame, Key, Modifiers, Painter, PointerButton, Pos2,
     Rect, Response, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use rp_project::art::{self, Drawing, Figure, Spot, Step};
