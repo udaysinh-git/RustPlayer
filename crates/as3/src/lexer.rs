@@ -63,9 +63,8 @@ pub fn tokens(text: &str) -> Parsed<Vec<Token>> {
     let mut out: Vec<Token> = Vec::new();
     let mut at = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
     let mut starts_line = true;
-    loop {
+    while let Some(c) = text[at..].chars().next() {
         // Spaces and comments.
-        let Some(c) = text[at..].chars().next() else { break };
         if c.is_whitespace() || c == '\u{FEFF}' {
             starts_line |= matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
             at += c.len_utf8();

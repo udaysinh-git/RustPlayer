@@ -1434,7 +1434,7 @@ impl<'a> Body<'a> {
                 self.code.place(end);
             }
             Expr::Assign("", target, value) => self.change(target, Change::Set(value), keep),
-            Expr::Assign(sign, target, value) => self.change(target, Change::With(*sign, value), keep),
+            Expr::Assign(sign, target, value) => self.change(target, Change::With(sign, value), keep),
             Expr::Function(function) if function.name.is_empty() => self.new_function(function),
             Expr::Function(function) => self.named_function(function),
             Expr::Comma(first, second) => {
