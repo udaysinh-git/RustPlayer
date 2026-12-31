@@ -8,7 +8,7 @@ Adobe ended support for Flash Player in December 2020 and blocked Flash content 
 
 It targets Windows and Linux. macOS may come later.
 
-**Expect most Flash games to break.** The Happy Wheels demo is the first game someone has played through a level in RustPlayer, and it still runs too slowly. No other full game has been tried yet. Games written in ActionScript 1 or 2, which covers most Flash games made before 2007, do not run their code at all.
+**Expect most Flash games to break.** The Happy Wheels demo is the first game someone has played through a level in RustPlayer, and its levels ran below full speed when last measured. No other full game has been tried yet. Games written in ActionScript 1 or 2, which covers most Flash games made before 2007, do not run their code at all.
 
 ## Progress
 
@@ -31,6 +31,8 @@ Last updated: 31 December 2026
 - [x] Loading a game packed inside another SWF
 - [x] Sound
 - [x] Saved games
+- [x] Drawing at the resolution of the window, on several processor cores
+- [ ] Extra frames between those of the game, for screens faster than the game
 - [ ] Video
 - [ ] 3D
 - [ ] ActionScript 1 and 2
@@ -63,7 +65,7 @@ rustplayer shot game.swf out.png 90 steps.txt
                                     the same, with mouse and keyboard steps from a file
 ```
 
-Press Escape to quit. Saved games are kept in `%APPDATA%\RustPlayer\saves` on Windows and `~/.local/share/rustplayer/saves` on Linux, with a folder for each game. The CHIP-8 keypad is on `1234`, `QWER`, `ASDF` and `ZXCV`.
+Shapes and text are drawn at the size of the window, so enlarging it makes them sharper. Press Escape to quit. Saved games are kept in `%APPDATA%\RustPlayer\saves` on Windows and `~/.local/share/rustplayer/saves` on Linux, with a folder for each game. The CHIP-8 keypad is on `1234`, `QWER`, `ASDF` and `ZXCV`.
 
 RustPlayer does not come with any games.
 

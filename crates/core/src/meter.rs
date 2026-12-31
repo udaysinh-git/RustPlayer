@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long one part of the player or one function of a game took.
@@ -27,27 +29,34 @@ struct Meter {
 }
 
 thread_local! {
-    static METER: RefCell<Option<Meter>> = const { RefCell::new(None) };
+    static METER: RefCell<Meter> = RefCell::default();
 }
+
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// What threads that are done with their work found.
+static FINISHED: Mutex<Vec<(Key, Entry)>> = Mutex::new(Vec::new());
 
 /// Something being timed until this is dropped.
 pub struct Span {
     _private: (),
 }
 
-/// Starts timing on this thread.
+/// Starts timing, on all threads.
 pub fn start() {
-    METER.with_borrow_mut(|m| *m = Some(Meter::default()));
+    ON.store(true, Ordering::Relaxed);
 }
 
 pub fn is_on() -> bool {
-    METER.with_borrow(Option::is_some)
+    ON.load(Ordering::Relaxed)
 }
 
 /// Times a function until the result is dropped. The key tells it from others.
 pub fn function(key: Key, name: impl FnOnce() -> String) -> Option<Span> {
+    if !is_on() {
+        return None;
+    }
     METER.with_borrow_mut(|meter| {
-        let meter = meter.as_mut()?;
         let entry = meter
             .entries
             .entry(key)
@@ -66,7 +75,6 @@ pub fn part(name: &'static str) -> Option<Span> {
 impl Drop for Span {
     fn drop(&mut self) {
         METER.with_borrow_mut(|meter| {
-            let Some(meter) = meter else { return };
             let Some(open) = meter.open.pop() else { return };
             let time = open.start.elapsed();
             if let Some(entry) = meter.entries.get_mut(&open.key) {
@@ -79,11 +87,32 @@ impl Drop for Span {
     }
 }
 
-/// Everything since the last call, longest first. Call it between frames.
+/// Hands over what this thread found. Call it when nothing is being timed.
+pub fn flush() {
+    if is_on() {
+        let found = METER.with_borrow_mut(|m| std::mem::take(&mut m.entries));
+        FINISHED.lock().unwrap_or_else(PoisonError::into_inner).extend(found);
+    }
+}
+
+/// Everything all threads handed over since the last call, and what this one
+/// found, longest first. Call it between frames.
 pub fn take() -> Vec<Entry> {
-    let mut entries: Vec<Entry> = METER.with_borrow_mut(|meter| {
-        meter.iter_mut().flat_map(|m| std::mem::take(&mut m.entries).into_values()).collect()
-    });
+    flush();
+    let found = std::mem::take(&mut *FINISHED.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut sums: HashMap<Key, Entry> = HashMap::new();
+    for (key, entry) in found {
+        match sums.get_mut(&key) {
+            Some(sum) => {
+                sum.time += entry.time;
+                sum.count += entry.count;
+            }
+            None => {
+                sums.insert(key, entry);
+            }
+        }
+    }
+    let mut entries: Vec<Entry> = sums.into_values().collect();
     entries.sort_by_key(|e| std::cmp::Reverse(e.time));
     entries
 }
@@ -102,7 +131,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(outer);
+        let other = std::thread::spawn(|| {
+            drop(part("outer"));
+            flush();
+        });
+        other.join().unwrap();
         let found = take();
+        assert_eq!(found[1].count, 2);
         assert_eq!((found[0].name.as_str(), found[0].count), ("inner", 2));
         assert!(found[0].time >= Duration::from_millis(40));
         assert!(found[1].time < found[0].time);

@@ -6,10 +6,10 @@ use rp_core::meter;
 use rp_swf::{Cap, ColorTransform, Edge, Fill, Gradient, Join, Layer, Matrix, Point, Shape, Spread};
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Path,
-    PathBuilder, PathSegment, Pattern, Pixmap, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+    PathBuilder, PathSegment, Pattern, PixmapMut, RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 
-use crate::bitmap::Picture;
+use crate::bitmap::{Look, Picture};
 
 /// Gradients are defined on a square reaching this far from its centre.
 const GRADIENT_EXTENT: f32 = 16384.0;
@@ -148,17 +148,32 @@ impl Drawing {
         all
     }
 
+    /// The pictures its parts are filled with, one for each part. Empty if there
+    /// are none at all.
+    pub fn looks(&self) -> Vec<Option<Look>> {
+        let look = |part: &Part| match &part.fill {
+            Paint::Bitmap { picture, .. } => Some(Look::new(&picture.borrow())),
+            _ => None,
+        };
+        if self.parts.iter().any(|p| matches!(p.fill, Paint::Bitmap { .. })) {
+            self.parts.iter().map(look).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn draw(
         &self,
-        canvas: &mut Pixmap,
+        canvas: &mut PixmapMut,
         view: Transform,
         color: ColorTransform,
         mask: Option<&Mask>,
+        looks: &[Option<Look>],
     ) {
         let scale = (view.sx * view.sy - view.kx * view.ky).abs().sqrt();
         let rule = self.rule();
         let (right, bottom) = (canvas.width() as f32, canvas.height() as f32);
-        for part in &self.parts {
+        for (index, part) in self.parts.iter().enumerate() {
             // Most of a large level is outside the window.
             let edge = part.stroke.as_ref().map_or(0.0, |s| s.width * scale * s.miter_limit.max(1.0));
             if let Some(area) = part.path.bounds().transform(view)
@@ -175,22 +190,12 @@ impl Drawing {
                 (_, Paint::Gradient(_)) => "draw: gradients",
                 (_, Paint::Bitmap { .. }) => "draw: areas filled with pictures",
             });
-            let surface = match &part.fill {
-                Paint::Bitmap { picture, .. } => Some(picture.borrow()),
-                _ => None,
-            };
-            let tinted;
-            let shader = match (&part.fill, &surface) {
-                (Paint::Bitmap { matrix, repeat, smooth, .. }, Some(surface)) => {
-                    let mut pixels = surface.pixels.as_ref();
-                    let mut opacity = color.multiply[3].clamp(0.0, 1.0);
-                    if color.multiply[..3] != [1.0; 3] || color.add != [0.0; 4] {
-                        tinted = crate::bitmap::tint(&surface.pixels, color);
-                        pixels = tinted.as_ref();
-                        opacity = 1.0;
-                    }
+            let look = looks.get(index).and_then(Option::as_ref);
+            let shader = match (&part.fill, look) {
+                (Paint::Bitmap { matrix, repeat, smooth, .. }, Some(look)) => {
+                    let (pixels, opacity) = look.tinted(color);
                     Some(Pattern::new(
-                        pixels,
+                        pixels.as_ref(),
                         if *repeat { SpreadMode::Repeat } else { SpreadMode::Pad },
                         if *smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest },
                         opacity,

@@ -654,7 +654,7 @@ pub fn register(vm: &mut Vm) {
             let start = rp_swf::ColorTransform::default();
             let color = player
                 .ancestors(id)
-                .fold(start, |inner, id| crate::combine(player.node(id).color, inner));
+                .fold(start, |inner, id| crate::scene::combine(player.node(id).color, inner));
             Ok(write_color(vm, color))
         })
         .getter("pixelBounds", |vm, this, _| {

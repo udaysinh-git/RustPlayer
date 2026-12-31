@@ -1,7 +1,7 @@
 //! flash.display.Graphics: drawing from scripts.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use rp_avm2::builtins::{arg, array, int_arg, number_arg, text_arg};
 use rp_avm2::{Kind, Res, Value, Vm};
@@ -30,15 +30,15 @@ pub struct Canvas {
     lines: Vec<(Stroke, Paint, Vec<Step>)>,
     pen: (f32, f32),
     /// All of the above ready to draw, until something changes.
-    ready: RefCell<Option<Rc<Drawing>>>,
+    ready: RefCell<Option<Arc<Drawing>>>,
 }
 
 impl Canvas {
-    pub fn drawing(&self) -> Rc<Drawing> {
+    pub fn drawing(&self) -> Arc<Drawing> {
         let make = || {
             let mut parts = self.done.clone();
             self.pending(&mut parts);
-            Rc::new(Drawing::from_parts(parts))
+            Arc::new(Drawing::from_parts(parts))
         };
         self.ready.borrow_mut().get_or_insert_with(make).clone()
     }

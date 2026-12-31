@@ -2,10 +2,10 @@
 //! in which each frame happens.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rp_avm2::vm::{ClassId, HostHooks};
 use rp_avm2::{Native, Obj, PropName, Res, Str, Throw, Value, Vm};
@@ -40,7 +40,7 @@ pub struct Library {
     characters: HashMap<u16, Item>,
     /// Shapes and pictures that were used before, ready to draw. Morph shapes
     /// have one for each ratio.
-    drawings: RefCell<HashMap<(u16, u16), Rc<Drawing>>>,
+    drawings: RefCell<HashMap<(u16, u16), Arc<Drawing>>>,
     pictures: RefCell<HashMap<u16, Option<Picture>>>,
     tracks: RefCell<HashMap<u16, Arc<Track>>>,
     /// Format of the soundtrack of the main timeline.
@@ -77,7 +77,7 @@ impl Library {
         let Some(Item::Other(Character::Bitmap(bitmap))) = self.characters.get(&id) else {
             return None;
         };
-        let picture = bitmap.decode().ok().and_then(Surface::new);
+        let picture = bitmap.decode().ok().and_then(Surface::from_image);
         self.pictures.borrow_mut().insert(id, picture.clone());
         picture
     }
@@ -127,7 +127,7 @@ impl Library {
         }
     }
 
-    fn drawing(&self, id: u16, ratio: u16) -> Option<Rc<Drawing>> {
+    fn drawing(&self, id: u16, ratio: u16) -> Option<Arc<Drawing>> {
         if let Some(known) = self.drawings.borrow().get(&(id, ratio)) {
             return Some(known.clone());
         }
@@ -140,7 +140,7 @@ impl Library {
             Item::Other(Character::Text(text)) => self.draw_text(text),
             _ => return None,
         };
-        let drawing = Rc::new(drawing);
+        let drawing = Arc::new(drawing);
         let mut drawings = self.drawings.borrow_mut();
         if drawings.len() >= MAX_DRAWINGS {
             drawings.clear();
@@ -312,7 +312,7 @@ pub struct Node {
     /// The object that uses this one as its mask.
     pub masks: Option<Id>,
     pub clip_depth: Option<u16>,
-    pub shape: Option<Rc<Drawing>>,
+    pub shape: Option<Arc<Drawing>>,
     pub picture: Option<Picture>,
     pub smooth: bool,
     pub text: Option<Box<TextBox>>,
@@ -320,7 +320,7 @@ pub struct Node {
     pub blend: &'static str,
     pub filters: Vec<Filter>,
     /// What the filters made of it last time.
-    pub painted: RefCell<Option<Box<Painted>>>,
+    pub painted: OnceCell<Arc<Mutex<Option<Box<Painted>>>>>,
     /// Shows only this part: left, top, width and height in twips.
     pub scroll: Option<[f32; 4]>,
     /// The part that stretches when the object is scaled: left, top, right and
@@ -439,8 +439,6 @@ pub struct Player {
     pub height: f64,
     pub frame_rate: f64,
     pub background: [u8; 4],
-    /// Size of a stage pixel on the canvas.
-    pub zoom: f32,
     pub errors: Vec<String>,
     pub invalidated: bool,
     /// Objects the player itself needs, by name.
@@ -488,7 +486,6 @@ impl Player {
             height,
             frame_rate,
             background,
-            zoom: 1.0,
             errors: Vec::new(),
             invalidated: false,
             kept: HashMap::new(),
@@ -543,7 +540,7 @@ impl Player {
             button: None,
             blend: "normal",
             filters: Vec::new(),
-            painted: RefCell::new(None),
+            painted: OnceCell::new(),
             scroll: None,
             grid: None,
             hit_area: None,
