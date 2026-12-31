@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use tiny_skia::{FillRule, Mask, Path, PathSegment, Pixmap, PixmapMut, Point, Transform};
 
-use crate::bitmap::{Rgba, mix, over};
+use crate::bitmap::{Rgba, Wide};
 
 /// How far a line may be from the curve it stands for, in pixels.
 const TOLERANCE: f32 = 0.1;
@@ -304,20 +304,16 @@ pub fn fill(
     });
 }
 
-fn share(color: Rgba, part: u32) -> Rgba {
-    color.map(|n| ((n as u32 * part + 127) / 255) as u8)
-}
-
 /// Puts a colour on a pixel that is covered by `cover` out of 255.
 #[inline(always)]
-fn put(out: &mut Rgba, color: Rgba, cover: u32) {
-    let color = if cover == 255 { color } else { share(color, cover) };
-    *out = if color[3] == 255 { color } else { over(*out, color) };
+fn put(out: &mut Rgba, color: Wide, cover: u32) {
+    let color = if cover == 255 { color } else { color.share(cover) };
+    *out = if color.alpha() == 255 { color.pixel() } else { color.over(Wide::new(*out)).pixel() };
 }
 
 /// Covers a row of pixels with the colours that `next` gives.
 #[inline(always)]
-fn put_row(out: &mut [Rgba], cover: u32, mask: Option<&[u8]>, mut next: impl FnMut() -> Rgba) {
+fn put_row(out: &mut [Rgba], cover: u32, mask: Option<&[u8]>, mut next: impl FnMut() -> Wide) {
     match mask {
         None => out.iter_mut().for_each(|out| put(out, next(), cover)),
         Some(mask) => {
@@ -344,13 +340,12 @@ impl Source<'_> {
         match self {
             Source::Solid(color) => {
                 if mask.is_some() {
-                    return put_row(out, cover, mask, || *color);
+                    return put_row(out, cover, mask, || Wide::new(*color));
                 }
-                let color = share(*color, cover);
-                match color[3] {
-                    255 => out.fill(color),
-                    0 if color == [0; 4] => {}
-                    _ => out.iter_mut().for_each(|out| *out = over(*out, color)),
+                let color = Wide::new(*color).share(cover);
+                match color.alpha() {
+                    255 => out.fill(color.pixel()),
+                    _ => out.iter_mut().for_each(|out| *out = color.over(Wide::new(*out)).pixel()),
                 }
             }
             Source::Linear { shades, beyond, place } => {
@@ -398,11 +393,24 @@ impl Source<'_> {
                         let color = pixels[wrap(y >> 16, size.1) * wide + wrap(x >> 16, size.0)];
                         x += step.0;
                         y += step.1;
-                        color
+                        Wide::new(color)
                     });
                 }
                 x -= 32768;
                 y -= 32768;
+                if step.1 == 0 {
+                    // Not turned, so all of this row comes from the same two.
+                    let row = |n: i64| &pixels[wrap(n, size.1) * wide..][..wide];
+                    let (above, below) = (row(y >> 16), row((y >> 16) + 1));
+                    let down = (y >> 8 & 255) as u32;
+                    return put_row(out, cover, mask, || {
+                        let across = (x >> 8 & 255) as u32;
+                        let (left, right) = (wrap(x >> 16, size.0), wrap((x >> 16) + 1, size.0));
+                        x += step.0;
+                        let top = Wide::new(above[left]).mix(Wide::new(above[right]), across);
+                        top.mix(Wide::new(below[left]).mix(Wide::new(below[right]), across), down)
+                    });
+                }
                 put_row(out, cover, mask, || {
                     let (column, row) = (x >> 16, y >> 16);
                     let (across, down) = ((x >> 8 & 255) as u32, (y >> 8 & 255) as u32);
@@ -410,8 +418,9 @@ impl Source<'_> {
                     let (top, bottom) = (wrap(row, size.1) * wide, wrap(row + 1, size.1) * wide);
                     x += step.0;
                     y += step.1;
-                    let above = mix(pixels[top + left], pixels[top + right], across);
-                    mix(above, mix(pixels[bottom + left], pixels[bottom + right], across), down)
+                    let pixel = |at: usize| Wide::new(pixels[at]);
+                    let above = pixel(top + left).mix(pixel(top + right), across);
+                    above.mix(pixel(bottom + left).mix(pixel(bottom + right), across), down)
                 });
             }
         }
@@ -419,7 +428,7 @@ impl Source<'_> {
 }
 
 #[inline(always)]
-fn shade(shades: &[Rgba], beyond: Beyond, at: f32) -> Rgba {
+fn shade(shades: &[Rgba], beyond: Beyond, at: f32) -> Wide {
     let at = match beyond {
         Beyond::Stay => at,
         Beyond::Repeat => at.rem_euclid(1.0),
@@ -429,7 +438,7 @@ fn shade(shades: &[Rgba], beyond: Beyond, at: f32) -> Rgba {
         }
     };
     let last = shades.len() - 1;
-    shades[((at * last as f32 + 0.5).max(0.0) as usize).min(last)]
+    Wide::new(shades[((at * last as f32 + 0.5).max(0.0) as usize).min(last)])
 }
 
 #[cfg(test)]
