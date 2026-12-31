@@ -9,13 +9,14 @@ use std::thread;
 use rp_core::{Fit, meter};
 use rp_swf::{ColorTransform, Filter, Matrix};
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect,
+    BlendMode, Color, FillRule, Mask, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect,
     Transform,
 };
 
 use crate::bitmap::{self, Look};
 use crate::filters::{self, Painted};
-use crate::shapes::{self, Drawing, Part};
+use crate::raster::{self, Outline, Source};
+use crate::shapes::{self, Drawing, Part, Prepared};
 use crate::stage::{Id, Kind, Player};
 use crate::{TWIPS, field, geom};
 
@@ -42,6 +43,8 @@ enum Step {
     Drawing {
         drawing: Arc<Drawing>,
         looks: Vec<Option<Look>>,
+        /// Made by the first thread that needs it, for the place it is needed at.
+        prepared: OnceLock<(Transform, Prepared)>,
         view: Transform,
         color: ColorTransform,
         mask: Option<usize>,
@@ -317,7 +320,7 @@ impl Recorder<'_> {
     ) {
         if !drawing.parts.is_empty() {
             let looks = drawing.looks();
-            self.list.steps.push(Step::Drawing { drawing, looks, view, color, mask });
+            self.list.steps.push(Step::Drawing { drawing, looks, prepared: OnceLock::new(), view, color, mask });
         }
     }
 
@@ -419,9 +422,19 @@ impl<'a> Painter<'a> {
             }
             let mask = mask.and_then(|m| canvas.masks.get(&m)?.as_ref());
             match step {
-                Step::Drawing { drawing, looks, view, color, .. } => {
-                    let view = view.post_concat(self.place).post_translate(-canvas.left, -canvas.top);
-                    drawing.draw(&mut canvas.pixels, view, *color, mask, looks);
+                Step::Drawing { drawing, looks, prepared, view, color, .. } => {
+                    let (place, whole) = (self.place, canvas.whole);
+                    let make = || drawing.prepare(view.post_concat(place), *color, whole);
+                    let (known, prepared) = prepared.get_or_init(|| (place, make()));
+                    // Painting one scene at two sizes is rare.
+                    let own;
+                    let prepared = if *known == place {
+                        prepared
+                    } else {
+                        own = make();
+                        &own
+                    };
+                    prepared.draw(&mut canvas.pixels, (canvas.left, canvas.top), *color, mask, looks);
                 }
                 Step::Picture { look, smooth, view, color, .. } => {
                     let _span = meter::part("draw: pictures");
@@ -553,10 +566,20 @@ fn draw_picture(
     if bitmap::blit(&look.pixels, canvas, view, smooth, color, mask) {
         return;
     }
-    let quality = if smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
-    let (pixels, opacity) = look.tinted(color);
-    let paint = PixmapPaint { quality, opacity, ..PixmapPaint::default() };
-    canvas.draw_pixmap(0, 0, pixels.as_ref(), &paint, view, mask);
+    let (width, height) = (canvas.width() as f32, canvas.height() as f32);
+    let Some(rect) = Rect::from_xywh(0.0, 0.0, look.pixels.width() as f32, look.pixels.height() as f32) else {
+        return;
+    };
+    let Some(area) = rect.transform(view) else { return };
+    if area.right() <= 0.0 || area.bottom() <= 0.0 || area.left() >= width || area.top() >= height {
+        return;
+    }
+    let outline = Outline::new(&PathBuilder::from_rect(rect), view, [0.0, 0.0, width, height]);
+    let (Some(outline), Some(place)) = (outline, view.invert()) else { return };
+    let (picture, opacity) = look.tinted(color);
+    let opacity = (opacity * 255.0).round() as u32;
+    let source = Source::Picture { picture, place, repeat: false, smooth, opacity };
+    raster::fill(canvas, (0.0, 0.0), &outline, FillRule::Winding, &source, mask);
 }
 
 pub fn combine(outer: ColorTransform, inner: ColorTransform) -> ColorTransform {
@@ -581,6 +604,7 @@ mod tests {
         let color = ColorTransform::default();
         let step = |drawing: Arc<Drawing>, mask: Option<usize>| Step::Drawing {
             looks: drawing.looks(),
+            prepared: OnceLock::new(),
             drawing,
             view: Transform::identity(),
             color,

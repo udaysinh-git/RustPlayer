@@ -58,7 +58,7 @@ impl Look {
     }
 }
 
-type Rgba = [u8; 4];
+pub type Rgba = [u8; 4];
 
 impl Surface {
     pub fn from_image(image: rp_swf::Image) -> Option<Picture> {
@@ -124,7 +124,8 @@ fn unmultiply([r, g, b, a]: Rgba) -> u32 {
     u32::from_be_bytes([a, part(r), part(g), part(b)])
 }
 
-fn over(below: Rgba, above: Rgba) -> Rgba {
+#[inline(always)]
+pub fn over(below: Rgba, above: Rgba) -> Rgba {
     let left = 255 - above[3] as u32;
     std::array::from_fn(|i| (above[i] as u32 + (below[i] as u32 * left + 127) / 255).min(255) as u8)
 }
@@ -156,7 +157,10 @@ struct Line {
 impl Line {
     fn new(length: u32, size: u32, scale: f32, start: f32, smooth: bool) -> Self {
         let at = |n: u32| (n as f32 + 0.5 - start) / scale;
-        let mut inside = (0..length).filter(|n| (0.0..size as f32).contains(&at(*n)));
+        // Look no further than one pixel around where it should be.
+        let ends = [start, start + size as f32 * scale];
+        let near = (ends[0].min(ends[1]) - 1.0).max(0.0) as u32..((ends[0].max(ends[1]) + 2.0).max(0.0) as u32).min(length);
+        let mut inside = near.filter(|n| (0.0..size as f32).contains(&at(*n)));
         let from = inside.next();
         let last = size as i32 - 1;
         let place = |n: u32| {
@@ -174,7 +178,8 @@ impl Line {
 }
 
 /// Mixes two colours: `part` of 256 of the second.
-fn mix(a: Rgba, b: Rgba, part: u32) -> Rgba {
+#[inline(always)]
+pub fn mix(a: Rgba, b: Rgba, part: u32) -> Rgba {
     std::array::from_fn(|i| ((a[i] as u32 * (256 - part) + b[i] as u32 * part + 128) >> 8) as u8)
 }
 
