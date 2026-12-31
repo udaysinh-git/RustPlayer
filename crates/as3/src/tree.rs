@@ -32,6 +32,8 @@ pub enum Expr {
     Name(String),
     Member(Box<Node>, String),
     Index(Box<Node>, Box<Node>),
+    /// `object.space::name`, or `space::name` alone.
+    Qualified(Option<Box<Node>>, String, Key),
     Call(Box<Node>, Vec<Node>),
     New(Box<Node>, Vec<Node>),
     /// `Vector.<T>`
@@ -47,6 +49,14 @@ pub enum Expr {
     Assign(&'static str, Box<Node>, Box<Node>),
     Function(Rc<Function>),
     Comma(Box<Node>, Box<Node>),
+}
+
+/// The last part of a name with a namespace.
+#[derive(Debug)]
+pub enum Key {
+    Word(String),
+    /// `space::[value]`
+    Value(Box<Node>),
 }
 
 #[derive(Debug)]
@@ -88,6 +98,7 @@ pub enum Action {
     /// `None` marks the default case.
     Switch(Node, Vec<(Option<Node>, Vec<Statement>)>),
     Label(String, Box<Statement>),
+    With(Node, Box<Statement>),
     Nothing,
 }
 
@@ -104,7 +115,8 @@ pub struct Facts {
     pub variables: Vec<(String, Type)>,
     /// Named functions, which exist from the start.
     pub functions: Vec<Rc<Function>>,
-    pub has_functions: bool,
+    /// Code elsewhere has to find its variables: it has functions or `with`.
+    pub shares_variables: bool,
     pub uses_arguments: bool,
     pub calls_super: bool,
 }
@@ -130,9 +142,11 @@ pub enum Access {
     Private,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Attributes {
     pub access: Access,
+    /// A namespace in place of `public` and the like.
+    pub space: Option<String>,
     pub is_static: bool,
     pub is_final: bool,
     pub is_override: bool,
@@ -176,10 +190,30 @@ pub struct Global<T> {
     pub item: T,
 }
 
+#[derive(Debug, Clone)]
+pub enum Address {
+    /// None was given, so it differs from all others.
+    Own,
+    Text(String),
+    /// The same as another namespace.
+    Like(String),
+}
+
+/// `namespace name = "address"`
+#[derive(Debug)]
+pub struct Space {
+    pub at: usize,
+    pub name: String,
+    pub address: Address,
+}
+
 #[derive(Debug, Default)]
 pub struct File {
     pub package: String,
     pub imports: Vec<String>,
+    pub spaces: Vec<Global<Space>>,
+    /// Namespaces from `use namespace`.
+    pub opened: Vec<(usize, String)>,
     pub classes: Vec<Class>,
     pub functions: Vec<Global<Rc<Function>>>,
     pub variables: Vec<Global<(String, Type, bool)>>,

@@ -53,7 +53,8 @@ pub struct Trait {
 }
 
 pub enum TraitKind {
-    Slot { id: u32, type_name: u32, constant: bool },
+    /// A `value` of 0 stands for the default of the type.
+    Slot { id: u32, type_name: u32, constant: bool, value: Constant },
     Method(u32),
     Getter(u32),
     Setter(u32),
@@ -178,6 +179,18 @@ impl Abc {
         self.names.add(bytes)
     }
 
+    /// A name whose namespace comes from the stack.
+    pub fn open_name(&mut self, name: &str) -> u32 {
+        let mut bytes = vec![0x0F];
+        number(&mut bytes, self.string(name));
+        self.names.add(bytes)
+    }
+
+    /// Both the namespace and the name come from the stack.
+    pub fn late_open_name(&mut self) -> u32 {
+        self.names.add(vec![0x11])
+    }
+
     /// Such as `Vector.<int>`.
     pub fn generic(&mut self, base: u32, parameter: u32) -> u32 {
         let mut bytes = vec![0x1D];
@@ -258,7 +271,7 @@ fn traits(out: &mut Vec<u8>, list: &[Trait]) {
         number(out, item.name);
         let flags = (item.is_final as u8) << 4 | (item.is_override as u8) << 5;
         let (kind, id, value) = match item.kind {
-            TraitKind::Slot { id, type_name, constant } => (if constant { 6 } else { 0 }, id, type_name),
+            TraitKind::Slot { id, type_name, constant, .. } => (if constant { 6 } else { 0 }, id, type_name),
             TraitKind::Method(method) => (1, 0, method),
             TraitKind::Getter(method) => (2, 0, method),
             TraitKind::Setter(method) => (3, 0, method),
@@ -267,8 +280,11 @@ fn traits(out: &mut Vec<u8>, list: &[Trait]) {
         out.push(kind | flags);
         number(out, id);
         number(out, value);
-        if matches!(item.kind, TraitKind::Slot { .. }) {
-            number(out, 0); // Starts with the default of its type.
+        if let TraitKind::Slot { value: (kind, index), .. } = item.kind {
+            number(out, index);
+            if index != 0 {
+                out.push(kind);
+            }
         }
     }
 }
