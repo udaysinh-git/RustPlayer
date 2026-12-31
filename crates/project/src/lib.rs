@@ -1,5 +1,6 @@
 //! Games in the making: their files, and turning them into a SWF.
 
+pub mod art;
 mod assets;
 mod build;
 mod font;
@@ -44,6 +45,12 @@ pub struct Project {
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// True for what can be the name of a class.
+fn is_name(part: &&str) -> bool {
+    let starts_well = part.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$');
+    starts_well && part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 /// Turns a name into one that every system accepts for a folder.
@@ -151,10 +158,6 @@ impl Project {
     /// Adds a file with an empty class. `class` can have a package in front.
     pub fn add_class(&self, class: &str) -> io::Result<PathBuf> {
         let parts: Vec<&str> = class.trim().split('.').collect();
-        let is_name = |part: &&str| {
-            let starts_well = part.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$');
-            starts_well && part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        };
         let Some((name, packages)) = parts.split_last().filter(|_| parts.iter().all(is_name)) else {
             return Err(invalid(format!("'{class}' cannot be the name of a class")));
         };
@@ -168,6 +171,32 @@ impl Project {
         let mut file = fs::File::create_new(&path)?;
         io::Write::write_all(&mut file, text.as_bytes())?;
         Ok(path)
+    }
+
+    /// All drawings, sorted by name.
+    pub fn drawings(&self) -> Vec<PathBuf> {
+        self.find(|path| path.extension().is_some_and(|e| e == art::EXTENSION))
+    }
+
+    /// Adds a file for a drawing, which code can use by this name.
+    pub fn add_drawing(&self, name: &str) -> io::Result<PathBuf> {
+        let name = name.trim();
+        if !is_name(&name) {
+            return Err(invalid(format!("'{name}' cannot be the name of a drawing")));
+        }
+        let folder = self.main.parent().unwrap_or(&self.folder).join(build::ART);
+        fs::create_dir_all(&folder)?;
+        let path = folder.join(format!("{name}.{}", art::EXTENSION));
+        let mut file = fs::File::create_new(&path)?;
+        io::Write::write_all(&mut file, art::Drawing::default().write().as_bytes())?;
+        Ok(path)
+    }
+
+    /// The drawing of what is on the stage when the game starts. There may be no
+    /// such file yet.
+    pub fn stage(&self) -> PathBuf {
+        let name = self.main.with_extension(art::EXTENSION);
+        self.main.with_file_name(build::ART).join(name.file_name().unwrap_or_default())
     }
 
     /// Where the finished game goes.
@@ -270,6 +299,33 @@ mod tests {
         let symbols: Vec<&str> = movie.symbols.iter().map(|s| s.1.as_str()).collect();
         assert_eq!(symbols, ["Main_Ball", "Main_level", "Main_missing", "Main_wrong", "Main"]);
         assert!(matches!(&movie.characters[&2], rp_swf::Character::Data(data) if data == b"###"));
+    }
+
+    #[test]
+    fn drawings_become_sprites() {
+        let folder = Folder::new("drawings");
+        let project = Project::open(&Project::create(&folder.0, "a", Template::Empty).unwrap()).unwrap();
+        assert!(project.add_drawing("my ship").is_err());
+        let ship = project.add_drawing("Ship").unwrap();
+        assert!(project.add_drawing("Ship").is_err());
+        let stage = project.add_drawing("Main").unwrap();
+        project.add_drawing("Wheel").unwrap();
+        assert_eq!((project.stage(), project.drawings().len()), (stage.clone(), 3));
+        // One of them has code of its own.
+        let code = project.add_class("Wheel").unwrap();
+        let wheel = "package { import flash.display.Sprite; public class Wheel extends Sprite {} }";
+        save(&code, wheel.as_bytes()).unwrap();
+        let mut figure = art::Figure::rectangle((0.0, 0.0), (10.0, 20.0));
+        figure.fill = Some([1, 2, 3, 255]);
+        save(&stage, art::Drawing { figures: vec![figure] }.write().as_bytes()).unwrap();
+        let movie = rp_swf::parse(&build(&project.main).unwrap_or_else(|e| panic!("{e}")).swf).unwrap();
+        let symbols: Vec<&str> = movie.symbols.iter().map(|s| s.1.as_str()).collect();
+        assert_eq!(symbols, ["Ship", "Wheel", "Main"]);
+        assert_eq!((movie.timeline[0].len(), movie.damaged), (1, 0));
+
+        save(&ship, b"RustPlayer drawing 1\nshape\nfill x\n").unwrap();
+        let Err(Failure::Code { root, problems }) = build(&project.main) else { panic!("this has a mistake") };
+        assert_eq!((root.join(&problems[0].file), problems[0].line), (ship, 3));
     }
 
     #[test]

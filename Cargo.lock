@@ -2818,6 +2818,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "rfd",
+ "rp-flash",
  "rp-project",
 ]
 

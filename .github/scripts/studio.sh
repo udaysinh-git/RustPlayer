@@ -49,6 +49,39 @@ if xdotool search --onlyvisible --name "Dodge.swf" >/dev/null 2>&1; then
   exit 1
 fi
 
+# Draw on the stage: a rectangle, an oval and a line by hand.
+drag() {
+  xdotool mousemove "$1" "$2" mousedown 1
+  sleep 0.1
+  shift 2
+  while [ $# -gt 0 ]; do
+    xdotool mousemove "$1" "$2"
+    sleep 0.05
+    shift 2
+  done
+  xdotool mouseup 1
+  sleep 0.2
+}
+xdotool mousemove 60 166 click 1
+sleep 1
+xdotool key r
+drag 560 250 640 300 760 380
+xdotool key o
+drag 800 250 850 300 940 360
+xdotool key y
+drag 600 450 640 420 690 470 740 420 790 470 840 420
+sleep 2
+import -window root "$out/studio-drawing.png"
+test "$(grep -c '^shape' "$work/dodge/art/Dodge.rpart")" = 3 || { echo "The drawing was not saved"; exit 1; }
+xdotool key F5
+window "Dodge.swf" >/dev/null
+sleep 3
+import -window root "$out/studio-stage.png"
+xdotool windowfocus "$main" key shift+F5
+sleep 1
+xdotool mousemove 60 68 click 1
+sleep 0.5
+
 # A mistake shows up without playing.
 xdotool mousemove 700 200 click 1
 sleep 0.5

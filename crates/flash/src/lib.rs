@@ -30,6 +30,18 @@ use tiny_skia::Transform;
 
 const TWIPS: f32 = 20.0;
 const MAX_STAGE: usize = 4096;
+/// Paints a shape on a transparent picture of `width` by `height` pixels, for
+/// programs that make them. A pixel of the shape becomes `scale` pixels, and its
+/// middle goes to `origin`. Returns red, green, blue and alpha, with the colours
+/// multiplied by alpha.
+pub fn paint_shape(shape: &rp_swf::Shape, width: u32, height: u32, scale: f32, origin: (f32, f32)) -> Option<Vec<u8>> {
+    let mut pixels = tiny_skia::Pixmap::new(width, height)?;
+    let view = Transform::from_row(scale / TWIPS, 0.0, 0.0, scale / TWIPS, origin.0, origin.1);
+    let drawing = shapes::Drawing::new(shape, &|_| None);
+    drawing.draw(&mut pixels.as_mut(), view, rp_swf::ColorTransform::default(), None, &[]);
+    Some(pixels.take())
+}
+
 /// Longest a script may keep the player busy, as in Flash.
 const TIME_LIMIT: Duration = Duration::from_secs(15);
 
