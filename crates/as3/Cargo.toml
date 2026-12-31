@@ -1,0 +1,12 @@
+[package]
+name = "rp-as3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rp-avm2.workspace = true

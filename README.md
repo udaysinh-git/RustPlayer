@@ -39,6 +39,19 @@ Last updated: 31 December 2026
 
 CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,850 match so far. Most of the others need player features from the list above.
 
+### Making games
+
+A studio for making Flash games is planned: draw, animate on a timeline, write code and press a key to play. [The plan](docs/studio.md) explains what it will do and in which order. It starts from the bottom:
+
+- [x] Compile ActionScript 3 into a SWF file (`rustplayer build`)
+- [ ] Studio window with a code editor and a play button
+- [ ] Images and sounds
+- [ ] Drawing
+- [ ] Timeline, symbols and tweens
+- [ ] Export as a program that runs without RustPlayer
+
+The compiler covers classes, interfaces, closures, packages, exceptions and vectors. It does not support XML literals, `with`, `[Embed]` or custom namespaces yet, and it does not check types. There is a small example game in [examples/dodge](examples/dodge/Dodge.as).
+
 ### Other systems
 
 - [x] CHIP-8 (no sound yet)
@@ -53,6 +66,7 @@ There are no releases yet. Open the latest successful run on the [Actions page](
 
 ```
 rustplayer game.swf                 play a file
+rustplayer build Main.as game.swf   make a game from ActionScript 3 source
 rustplayer info game.swf            list what a Flash file contains and what is missing
 rustplayer shot game.swf out.png 10 save frame 10 as an image
 rustplayer sound game.swf out.wav 90
@@ -86,7 +100,8 @@ The player does not run in an operating system sandbox, and nobody has audited i
 | Folder | Contents |
 | --- | --- |
 | `crates/core` | The interface every engine implements |
-| `crates/swf` | SWF file reader |
+| `crates/swf` | SWF file reader and writer |
+| `crates/as3` | ActionScript 3 compiler |
 | `crates/avm2` | ActionScript 3 engine |
 | `crates/flash` | Flash display list, events, input, drawing, text and sound |
 | `crates/chip8` | CHIP-8 engine |

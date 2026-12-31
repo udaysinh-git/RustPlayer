@@ -72,13 +72,25 @@ jobs:
         timeout-minutes: 8
         if: runner.os == 'Linux'
         run: bash .github/scripts/conformance.sh target/release/rustplayer conformance.txt
+      - name: Compiler
+        timeout-minutes: 8
+        if: runner.os == 'Linux' && !cancelled()
+        run: bash .github/scripts/compile.sh target/release/rustplayer compiler.txt
+      - name: Example game
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          target/release/rustplayer build examples/dodge/Dodge.as dodge.swf
+          target/release/rustplayer shot dodge.swf samples/dodge.png 40 | tee dodge.txt
+          test ! -s dodge.txt
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux' && !cancelled()
         with:
           name: conformance
-          path: conformance.txt
+          path: |
+            conformance.txt
+            compiler.txt
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !cancelled()
         with:
           name: sample-images
           path: samples/*.png

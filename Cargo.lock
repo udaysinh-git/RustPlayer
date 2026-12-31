@@ -877,6 +877,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-as3"
+version = "0.1.0"
+dependencies = [
+ "rp-avm2",
+]
+
+[[package]]
 name = "rp-avm2"
 version = "0.1.0"
 dependencies = [
@@ -948,6 +955,7 @@ dependencies = [
  "cpal",
  "minifb",
  "png",
+ "rp-as3",
  "rp-chip8",
  "rp-core",
  "rp-flash",

@@ -6,6 +6,7 @@ mod effects;
 mod reader;
 mod shape;
 mod text;
+pub mod write;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
