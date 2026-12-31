@@ -226,7 +226,8 @@ impl Cells {
                 let next = match rule {
                     FillRule::Winding => sum.abs().min(1.0),
                     FillRule::EvenOdd => {
-                        let part = sum.abs() % 2.0;
+                        let sum = sum.abs();
+                        let part = sum - (sum * 0.5) as i32 as f32 * 2.0;
                         if part > 1.0 { 2.0 - part } else { part }
                     }
                 };
@@ -304,26 +305,49 @@ pub fn fill(
     });
 }
 
-/// Puts a colour on a pixel that is covered by `cover` out of 255.
+/// Colours that are worked out before they are put on the picture. The second
+/// step is much faster for several pixels at a time.
+const BATCH: usize = 32;
+
+/// Puts four colours on the pixels below them. Written so that the compiler
+/// can do all sixteen channels at once.
 #[inline(always)]
-fn put(out: &mut Rgba, color: Wide, cover: u32) {
-    let color = if cover == 255 { color } else { color.share(cover) };
-    *out = if color.alpha() == 255 { color.pixel() } else { color.over(Wide::new(*out)).pixel() };
+fn blend(out: &mut [Rgba; 4], colors: &[Rgba; 4]) {
+    let above: [u8; 16] = std::array::from_fn(|i| colors[i / 4][i % 4]);
+    let left: [u16; 16] = std::array::from_fn(|i| 255 - above[i | 3] as u16);
+    let below: [u16; 16] = std::array::from_fn(|i| out[i / 4][i % 4] as u16);
+    let kept: [u16; 16] = std::array::from_fn(|i| below[i] * left[i] + 128);
+    let mixed: [u8; 16] = std::array::from_fn(|i| above[i].saturating_add(((kept[i] + (kept[i] >> 8)) >> 8) as u8));
+    *out = std::array::from_fn(|i| std::array::from_fn(|n| mixed[i * 4 + n]));
+}
+
+fn blend_row(out: &mut [Rgba], colors: &[Rgba]) {
+    let (out, rest) = out.as_chunks_mut::<4>();
+    let (colors, last) = colors.as_chunks::<4>();
+    for (out, colors) in out.iter_mut().zip(colors) {
+        blend(out, colors);
+    }
+    for (out, color) in rest.iter_mut().zip(last) {
+        *out = Wide::new(*color).over(Wide::new(*out)).pixel();
+    }
 }
 
 /// Covers a row of pixels with the colours that `next` gives.
 #[inline(always)]
 fn put_row(out: &mut [Rgba], cover: u32, mask: Option<&[u8]>, mut next: impl FnMut() -> Wide) {
-    match mask {
-        None => out.iter_mut().for_each(|out| put(out, next(), cover)),
-        Some(mask) => {
-            for (out, mask) in out.iter_mut().zip(mask) {
-                let color = next();
-                if *mask > 0 {
-                    put(out, color, (cover * *mask as u32 + 127) / 255);
+    let mut colors = [[0; 4]; BATCH];
+    for (index, out) in out.chunks_mut(BATCH).enumerate() {
+        let colors = &mut colors[..out.len()];
+        match mask {
+            None if cover == 255 => colors.iter_mut().for_each(|color| *color = next().pixel()),
+            None => colors.iter_mut().for_each(|color| *color = next().share(cover).pixel()),
+            Some(mask) => {
+                for (color, mask) in colors.iter_mut().zip(&mask[index * BATCH..]) {
+                    *color = next().share((cover * *mask as u32 + 127) / 255).pixel();
                 }
             }
         }
+        blend_row(out, colors);
     }
 }
 
@@ -345,15 +369,37 @@ impl Source<'_> {
                 let color = Wide::new(*color).share(cover);
                 match color.alpha() {
                     255 => out.fill(color.pixel()),
-                    _ => out.iter_mut().for_each(|out| *out = color.over(Wide::new(*out)).pixel()),
+                    _ => {
+                        let colors = [color.pixel(); BATCH];
+                        out.chunks_mut(BATCH).for_each(|out| blend_row(out, &colors[..out.len()]));
+                    }
                 }
             }
             Source::Linear { shades, beyond, place } => {
-                let mut x = start(place).0 as f32;
+                // Positions in parts of 2^32 of a shade.
+                let fixed = |n: f64| (n * (SHADES as u64 * (1 << 31)) as f64) as i64;
+                let mut at = fixed(start(place).0 + 1.0);
+                let step = fixed(place.sx as f64);
+                let last = SHADES as i64 - 1;
+                let shade = |at: i64| {
+                    let at = at >> 32;
+                    let index = match beyond {
+                        Beyond::Stay => at.clamp(0, last),
+                        Beyond::Repeat => at & last,
+                        Beyond::Mirror if at & (last + 1) != 0 => last - (at & last),
+                        Beyond::Mirror => at & last,
+                    };
+                    shades[index as usize]
+                };
+                if (step * out.len() as i64).abs() < 1 << 32 {
+                    // Runs along the row, so all of it looks the same.
+                    let middle = shade(at + step * (out.len() / 2) as i64);
+                    return Source::Solid(middle).paint(out, (0.0, 0.0), cover, mask);
+                }
                 put_row(out, cover, mask, || {
-                    let color = shade(shades, *beyond, x * 0.5 + 0.5);
-                    x += place.sx;
-                    color
+                    let color = shade(at);
+                    at = at.wrapping_add(step);
+                    Wide::new(color)
                 });
             }
             Source::Radial { shades, beyond, place, focus } => {
