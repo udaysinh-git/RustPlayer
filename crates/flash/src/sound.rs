@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rp_avm2::builtins::{arg, bytes, int_arg, nothing, number_arg};
 use rp_avm2::{Kind, Res, Value, Vm};
@@ -20,9 +20,17 @@ const MAX_SAMPLES: usize = RATE as usize * 60 * 20;
 /// Seconds a full change of volume takes. Sudden changes are heard as clicks.
 const FADE: f32 = 0.005;
 
+/// Bytes of a long MP3 sound to unpack before it starts. A few seconds' worth.
+const HEAD: usize = 48 * 1024;
+
+type Samples = Vec<[i16; 2]>;
+
 /// An unpacked sound.
 pub struct Track {
-    samples: Vec<[i16; 2]>,
+    /// All of it, or just the start if `whole` is there.
+    samples: Samples,
+    /// Another thread unpacks long sounds, so that the game does not wait.
+    whole: Option<Arc<OnceLock<Samples>>>,
     rate: u32,
 }
 
@@ -32,9 +40,7 @@ impl Track {
         // MP3 sounds start with the length of the silence that encoders add.
         if sound.format.codec == 2 {
             let (lead, data) = sound.data.split_at(sound.data.len().min(2));
-            let mut track = decode(sound.format, data);
-            track.trim(lead, count);
-            return Arc::new(track);
+            return Arc::new(Self::packed(sound.format, data, lead, count));
         }
         let mut track = decode(sound.format, &sound.data);
         track.samples.truncate(count);
@@ -46,17 +52,56 @@ impl Track {
         if format.codec == 2 {
             let data: Vec<u8> =
                 blocks.iter().flat_map(|b| b.get(4..).unwrap_or_default()).copied().collect();
-            let mut track = decode(format, &data);
             let lead = blocks.first().and_then(|b| b.get(2..4)).unwrap_or_default();
-            track.trim(lead, MAX_SAMPLES);
-            return Arc::new(track);
+            return Arc::new(Self::packed(format, &data, lead, MAX_SAMPLES));
         }
         let mut samples = Vec::new();
         for block in blocks {
             samples.extend(decode(format, block).samples);
         }
         samples.truncate(MAX_SAMPLES);
-        Arc::new(Self { samples, rate: format.rate })
+        Arc::new(Self { samples, whole: None, rate: format.rate })
+    }
+
+    /// An MP3 sound.
+    fn packed(format: SoundFormat, data: &[u8], lead: &[u8], count: usize) -> Self {
+        let unpack = |data: &[u8], lead: &[u8]| {
+            let mut track = decode(format, data);
+            track.trim(lead, count);
+            track
+        };
+        if data.len() < HEAD * 2 {
+            return unpack(data, lead);
+        }
+        let mut track = unpack(&data[..HEAD], lead);
+        let whole = Arc::new(OnceLock::new());
+        let (result, all, skipped) = (whole.clone(), data.to_vec(), lead.to_vec());
+        let work = move || {
+            let mut track = decode(format, &all);
+            track.trim(&skipped, count);
+            let _ = result.set(track.samples);
+        };
+        match std::thread::Builder::new().spawn(work) {
+            Ok(_) => track.whole = Some(whole),
+            Err(_) => return unpack(data, lead),
+        }
+        track
+    }
+
+    /// The samples up to a position at least. Waits for them if it has to.
+    fn until(&self, position: f64) -> &[[i16; 2]] {
+        match &self.whole {
+            None => &self.samples,
+            Some(whole) => match whole.get() {
+                Some(whole) => whole,
+                None if position < self.samples.len() as f64 => &self.samples,
+                None => whole.wait(),
+            },
+        }
+    }
+
+    fn all(&self) -> &[[i16; 2]] {
+        self.until(f64::INFINITY)
     }
 
     /// Removes the lead-in, whose length is given as two bytes, and what comes
@@ -68,20 +113,20 @@ impl Track {
     }
 
     fn milliseconds(&self) -> f64 {
-        self.samples.len() as f64 * 1000.0 / self.rate as f64
+        self.all().len() as f64 * 1000.0 / self.rate as f64
     }
 
     /// Follows a smooth curve through the four samples around a position.
-    fn at(&self, position: f64) -> Option<[f32; 2]> {
+    fn at(samples: &[[i16; 2]], position: f64) -> Option<[f32; 2]> {
         let index = position as usize;
-        let here = *self.samples.get(index)?;
+        let here = *samples.get(index)?;
         let part = (position - index as f64) as f32;
         if part == 0.0 {
             return Some(here.map(|n| n as f32 / 32768.0));
         }
-        let before = self.samples[index.saturating_sub(1)];
-        let next = self.samples.get(index + 1).copied().unwrap_or(here);
-        let after = self.samples.get(index + 2).copied().unwrap_or(next);
+        let before = samples[index.saturating_sub(1)];
+        let next = samples.get(index + 1).copied().unwrap_or(here);
+        let after = samples.get(index + 2).copied().unwrap_or(next);
         Some([0, 1].map(|i| {
             let [a, b, c, d] = [before[i], here[i], next[i], after[i]].map(f32::from);
             let first = (c - a) / 2.0;
@@ -125,7 +170,7 @@ fn decode(format: SoundFormat, data: &[u8]) -> Track {
         // Speech codecs are not supported and stay silent.
         _ => Vec::new(),
     };
-    Track { samples, rate }
+    Track { samples, whole: None, rate }
 }
 
 const STEPS: [i32; 89] = [
@@ -253,7 +298,9 @@ impl Voice {
     fn add_to(&mut self, out: &mut [[f32; 2]], rate: u32) {
         let step = self.track.rate as f64 / rate as f64;
         let most = 1.0 / (FADE * rate as f32);
-        let length = self.track.samples.len() as f64;
+        // The curve between samples looks a little ahead.
+        let samples = self.track.until(self.position + out.len() as f64 * step + 4.0);
+        let length = samples.len() as f64;
         for out in out {
             if self.position >= length {
                 self.loops -= 1;
@@ -265,7 +312,7 @@ impl Voice {
             }
             glide(&mut self.level, &self.volume, most);
             let silent = self.stopping && self.level == [0.0; 4];
-            let sample = self.track.at(self.position);
+            let sample = Track::at(samples, self.position);
             let (false, 1.., Some([left, right])) = (silent, self.loops, sample) else {
                 self.over = true;
                 return;
@@ -646,10 +693,11 @@ pub fn register(vm: &mut Vm) {
             let start = number_arg(vm, args, 2, 0.0)?;
             let from = if start >= 0.0 { start } else { number_of_last(vm, this)? };
             let target = bytes::own(vm, &arg(args, 0))?;
+            let samples = track.all();
             let mut done = 0;
             for index in 0..count {
                 let at = (from + index as f64) * track.rate as f64 / RATE as f64;
-                let Some(pair) = track.at(at) else { break };
+                let Some(pair) = Track::at(samples, at) else { break };
                 for value in pair {
                     let value =
                         if target.little_endian { value.to_le_bytes() } else { value.to_be_bytes() };
@@ -701,7 +749,7 @@ fn number_of_last(vm: &mut Vm, this: &Value) -> Res<f64> {
 }
 
 fn size_of(vm: &mut Vm, this: &Value) -> Res<u32> {
-    Ok(track_of(vm, this)?.map_or(0, |t| t.samples.len() as u32))
+    Ok(track_of(vm, this)?.map_or(0, |t| t.all().len() as u32))
 }
 
 fn set_pan(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
@@ -720,16 +768,36 @@ mod tests {
     use super::*;
 
     fn track(samples: &[i16]) -> Arc<Track> {
-        Arc::new(Track { samples: samples.iter().map(|n| [*n; 2]).collect(), rate: RATE })
+        Arc::new(Track { samples: samples.iter().map(|n| [*n; 2]).collect(), whole: None, rate: RATE })
     }
 
     #[test]
     fn lead_in_is_skipped() {
-        let mut track = Track { samples: (0..10).map(|n| [n; 2]).collect(), rate: RATE };
+        let mut track = Track { samples: (0..10).map(|n| [n; 2]).collect(), whole: None, rate: RATE };
         track.trim(&[3, 0], 4);
         assert_eq!(track.samples, [[3; 2], [4; 2], [5; 2], [6; 2]]);
         track.trim(&[200, 0], 4);
         assert!(track.samples.is_empty());
+    }
+
+    #[test]
+    fn long_sounds_go_on_after_their_start() {
+        let whole = Arc::new(OnceLock::new());
+        let start = vec![[16384; 2]; 100];
+        let track = Arc::new(Track { samples: start, whole: Some(whole.clone()), rate: RATE });
+        let mixer = Mixer::default();
+        mixer.start(Voice::new(track, 1, Source::Script));
+        let mut output = mixer.output();
+        let mut out = [[0.0; 2]; 50];
+        output.fill(&mut out, RATE);
+        assert_eq!(out, [[0.5; 2]; 50]);
+        // The next part needs more than the start, so it waits for the rest.
+        let work = std::thread::spawn(move || whole.set(vec![[16384; 2]; 120]).unwrap());
+        let mut out = [[0.0; 2]; 80];
+        output.fill(&mut out, RATE);
+        work.join().unwrap();
+        assert_eq!(out[..70], [[0.5; 2]; 70]);
+        assert_eq!(out[70..], [[0.0; 2]; 10]);
     }
 
     #[test]
