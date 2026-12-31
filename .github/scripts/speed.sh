@@ -5,7 +5,9 @@ set -euo pipefail
 new=$(realpath "$1")
 work=$(mktemp -d)
 python3 -I "$(dirname "$0")/speed.py" "$work"
-"$new" build "$(dirname "$0")/speed/Physics.as" "$work/physics.swf"
+for name in Physics Shapes Fills; do
+  "$new" build "$(dirname "$0")/speed/$name.as" "$work/${name,,}.swf"
+done
 players=("$new")
 run=$(gh run list -b main -w CI -s success -L 1 --json databaseId -q '.[0].databaseId') || run=
 if [ -n "$run" ] && timeout 60 gh run download "$run" -n rustplayer-Linux -D "$work/main"; then
@@ -29,10 +31,11 @@ best() {
   echo "### Speed in milliseconds"
   echo '| File | This build | main |'
   echo '| --- | --- | --- |'
-  for name in properties calls classes physics picture scaled; do
+  for name in properties calls classes physics picture scaled shapes fills; do
     row="| $name"
     for player in "${players[@]}"; do
       case $name in
+        shapes | fills) row+=" | $(best "$player" shot "$work/$name.swf" "$work/out.png" 20)" ;;
         picture | scaled) row+=" | $(best "$player" shot "$work/$name.swf" "$work/out.png" 120)" ;;
         *) row+=" | $(best "$player" trace "$work/$name.swf" 1)" ;;
       esac

@@ -1,0 +1,4 @@
+# Processors sold since about 2009 can do this, and so can everything that runs
+# Windows 11. Painting is much slower without.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

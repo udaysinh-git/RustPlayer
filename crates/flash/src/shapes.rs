@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use rp_core::meter;
 use rp_swf::{Cap, ColorTransform, Edge, Fill, Gradient, Join, Layer, Matrix, Point, Shape, Spread};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Path,
-    PathBuilder, PathSegment, Pattern, PixmapMut, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Mask, Path, PathBuilder, PathSegment, PathStroker, PixmapMut, Stroke,
+    Transform,
 };
 
-use crate::bitmap::{Look, Picture};
+use crate::bitmap::{Look, Picture, Rgba};
+use crate::raster::{self, Beyond, Outline, SHADES, Source};
 
 /// Gradients are defined on a square reaching this far from its centre.
 const GRADIENT_EXTENT: f32 = 16384.0;
@@ -162,61 +163,107 @@ impl Drawing {
         }
     }
 
+    /// Works out everything that is the same for all threads that will paint
+    /// this. `whole` is the area they paint: left, top, right and bottom.
+    pub fn prepare(&self, view: Transform, color: ColorTransform, whole: [f32; 4]) -> Prepared {
+        let scale = (view.sx * view.sy - view.kx * view.ky).abs().sqrt();
+        let areas = self.parts.iter().enumerate().filter_map(|(index, part)| {
+            // Most of a large level is outside the window.
+            let edge = part.stroke.as_ref().map_or(0.0, |s| s.width * scale * s.miter_limit.max(1.0));
+            if let Some(area) = part.path.bounds().transform(view)
+                && (area.right() + edge < whole[0] - 1.0
+                    || area.bottom() + edge < whole[1] - 1.0
+                    || area.left() - edge > whole[2] + 1.0
+                    || area.top() - edge > whole[3] + 1.0)
+            {
+                return None;
+            }
+            let _span = meter::part("draw: outlines of areas");
+            let colors = match &part.fill {
+                Paint::Solid(solid) => Colors::Solid(stored(apply(color, *solid))),
+                Paint::Gradient(gradient) => gradient_colors(gradient, color, view)?,
+                Paint::Bitmap { matrix, repeat, smooth, .. } => Colors::Picture {
+                    index,
+                    place: view.pre_concat(transform(*matrix)).invert()?,
+                    repeat: *repeat,
+                    smooth: *smooth,
+                },
+            };
+            let outline = match &part.stroke {
+                None => Outline::new(&part.path, view, whole)?,
+                Some(_) if scale <= 0.0 => return None,
+                Some(stroke) => {
+                    // Flash never draws a line thinner than one pixel.
+                    let stroke = Stroke { width: stroke.width.max(1.0 / scale), ..stroke.clone() };
+                    let path = part.path.stroke(&stroke, PathStroker::compute_resolution_scale(&view))?;
+                    Outline::new(&path, view, whole)?
+                }
+            };
+            let rule = if part.stroke.is_some() { FillRule::Winding } else { self.rule() };
+            Some(Area { outline, rule, colors })
+        });
+        Prepared { areas: areas.collect() }
+    }
+
+    /// Draws all of it on a canvas that is not part of a larger one.
+    pub fn draw(&self, canvas: &mut PixmapMut, view: Transform) {
+        let whole = [0.0, 0.0, canvas.width() as f32, canvas.height() as f32];
+        let color = ColorTransform::default();
+        self.prepare(view, color, whole).draw(canvas, (0.0, 0.0), color, None, &self.looks());
+    }
+}
+
+/// A drawing at one size and place, ready to paint.
+pub struct Prepared {
+    areas: Vec<Area>,
+}
+
+struct Area {
+    outline: Outline,
+    rule: FillRule,
+    colors: Colors,
+}
+
+/// Like `Source`, which borrows what this owns.
+enum Colors {
+    Solid(Rgba),
+    Gradient { shades: Vec<Rgba>, beyond: Beyond, place: Transform, focus: Option<f32> },
+    /// `index` says which of the looks to use.
+    Picture { index: usize, place: Transform, repeat: bool, smooth: bool },
+}
+
+impl Prepared {
+    /// `corner` is where the canvas is in the output.
     pub fn draw(
         &self,
         canvas: &mut PixmapMut,
-        view: Transform,
+        corner: (f32, f32),
         color: ColorTransform,
         mask: Option<&Mask>,
         looks: &[Option<Look>],
     ) {
-        let scale = (view.sx * view.sy - view.kx * view.ky).abs().sqrt();
-        let rule = self.rule();
-        let (right, bottom) = (canvas.width() as f32, canvas.height() as f32);
-        for (index, part) in self.parts.iter().enumerate() {
-            // Most of a large level is outside the window.
-            let edge = part.stroke.as_ref().map_or(0.0, |s| s.width * scale * s.miter_limit.max(1.0));
-            if let Some(area) = part.path.bounds().transform(view)
-                && (area.right() + edge < -1.0
-                    || area.bottom() + edge < -1.0
-                    || area.left() - edge > right + 1.0
-                    || area.top() - edge > bottom + 1.0)
-            {
-                continue;
-            }
-            let _span = meter::part(match (&part.stroke, &part.fill) {
-                (Some(_), _) => "draw: outlines",
-                (_, Paint::Solid(_)) => "draw: plain areas",
-                (_, Paint::Gradient(_)) => "draw: gradients",
-                (_, Paint::Bitmap { .. }) => "draw: areas filled with pictures",
+        for area in &self.areas {
+            let _span = meter::part(match &area.colors {
+                Colors::Solid(_) => "draw: plain areas",
+                Colors::Gradient { .. } => "draw: gradients",
+                Colors::Picture { .. } => "draw: areas filled with pictures",
             });
-            let look = looks.get(index).and_then(Option::as_ref);
-            let shader = match (&part.fill, look) {
-                (Paint::Bitmap { matrix, repeat, smooth, .. }, Some(look)) => {
-                    let (pixels, opacity) = look.tinted(color);
-                    Some(Pattern::new(
-                        pixels.as_ref(),
-                        if *repeat { SpreadMode::Repeat } else { SpreadMode::Pad },
-                        if *smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest },
-                        opacity,
-                        transform(*matrix),
-                    ))
+            let source = match &area.colors {
+                Colors::Solid(color) => Source::Solid(*color),
+                Colors::Gradient { shades, beyond, place, focus: None } => {
+                    Source::Linear { shades, beyond: *beyond, place: *place }
                 }
-                (Paint::Solid(solid), _) => Some(Shader::SolidColor(apply(color, *solid))),
-                (Paint::Gradient(gradient), _) => gradient_shader(gradient, color),
-                _ => None,
+                Colors::Gradient { shades, beyond, place, focus: Some(focus) } => {
+                    Source::Radial { shades, beyond: *beyond, place: *place, focus: *focus }
+                }
+                Colors::Picture { index, place, repeat, smooth } => {
+                    let Some(look) = looks.get(*index).and_then(Option::as_ref) else { continue };
+                    let (picture, opacity) = look.tinted(color);
+                    let opacity = (opacity * 255.0).round() as u32;
+                    Source::Picture { picture, place: *place, repeat: *repeat, smooth: *smooth, opacity }
+                }
             };
-            let Some(shader) = shader else { continue };
-            let paint = tiny_skia::Paint { shader, ..Default::default() };
-            match &part.stroke {
-                None => canvas.fill_path(&part.path, &paint, rule, view, mask),
-                Some(stroke) if scale > 0.0 => {
-                    // Flash never draws a line thinner than one pixel.
-                    let stroke = Stroke { width: stroke.width.max(1.0 / scale), ..stroke.clone() };
-                    canvas.stroke_path(&part.path, &paint, &stroke, view, mask);
-                }
-                Some(_) => {}
-            }
+            raster::fill(canvas, corner, &area.outline, area.rule, &source, mask);
         }
     }
 }
@@ -413,45 +460,52 @@ fn add_edge(path: &mut PathBuilder, edge: &Edge) {
     }
 }
 
-fn gradient_shader(gradient: &Gradient, color: ColorTransform) -> Option<Shader<'static>> {
+/// A colour as it is kept in pictures.
+fn stored(color: Color) -> Rgba {
+    let color = color.premultiply().to_color_u8();
+    [color.red(), color.green(), color.blue(), color.alpha()]
+}
+
+fn gradient_colors(gradient: &Gradient, color: ColorTransform, view: Transform) -> Option<Colors> {
     let last = apply(color, gradient.stops.last()?.1);
     let mut stops: Vec<_> = gradient.stops.iter().map(|(at, c)| (*at, apply(color, *c))).collect();
     if gradient.linear_rgb {
         stops = blend_in_linear_light(&stops);
     }
-    let stops = stops.into_iter().map(|(at, c)| GradientStop::new(at, c)).collect();
-    let spread = match gradient.spread {
-        Spread::Pad => SpreadMode::Pad,
-        Spread::Reflect => SpreadMode::Reflect,
-        Spread::Repeat => SpreadMode::Repeat,
-    };
-    let matrix = transform(gradient.matrix);
-    let shader = if gradient.radial {
-        let focus = gradient.focal_point.clamp(-0.98, 0.98) * GRADIENT_EXTENT;
-        RadialGradient::new(
-            (focus, 0.0).into(),
-            0.0,
-            (0.0, 0.0).into(),
-            GRADIENT_EXTENT,
-            stops,
-            spread,
-            matrix,
-        )
-    } else {
-        LinearGradient::new(
-            (-GRADIENT_EXTENT, 0.0).into(),
-            (GRADIENT_EXTENT, 0.0).into(),
-            stops,
-            spread,
-            matrix,
-        )
-    };
+    let place = transform(gradient.matrix).pre_scale(GRADIENT_EXTENT, GRADIENT_EXTENT);
     // A gradient squashed to nothing shows its last colour.
-    Some(shader.unwrap_or(Shader::SolidColor(last)))
+    let Some(place) = view.pre_concat(place).invert() else { return Some(Colors::Solid(stored(last))) };
+    let beyond = match gradient.spread {
+        Spread::Pad => Beyond::Stay,
+        Spread::Reflect => Beyond::Mirror,
+        Spread::Repeat => Beyond::Repeat,
+    };
+    let focus = gradient.radial.then(|| gradient.focal_point.clamp(-0.98, 0.98));
+    Some(Colors::Gradient { shades: shades(&stops), beyond, place, focus })
 }
 
-/// The renderer only blends sRGB values, so follow the linear light curve by
-/// adding stops along it.
+/// The colours from the start of a gradient to its end.
+fn shades(stops: &[(f32, Color)]) -> Vec<Rgba> {
+    let mut next = 0;
+    let shade = |index: usize| {
+        let at = index as f32 / (SHADES - 1) as f32;
+        while stops.get(next).is_some_and(|(stop, _)| *stop <= at) {
+            next += 1;
+        }
+        let (Some((from, a)), Some((to, b))) = (stops.get(next.wrapping_sub(1)), stops.get(next)) else {
+            // Before the first one, or after the last.
+            return stored(stops[next.min(stops.len() - 1)].1);
+        };
+        let mix = |a: f32, b: f32| (a + (b - a) * (at - from) / (to - from)).clamp(0.0, 1.0);
+        let mixed =
+            Color::from_rgba(mix(a.red(), b.red()), mix(a.green(), b.green()), mix(a.blue(), b.blue()), mix(a.alpha(), b.alpha()));
+        stored(mixed.unwrap_or(*a))
+    };
+    (0..SHADES).map(shade).collect()
+}
+
+/// The colours between two stops are mixed as sRGB values, so follow the linear
+/// light curve by adding stops along it.
 fn blend_in_linear_light(stops: &[(f32, Color)]) -> Vec<(f32, Color)> {
     const STEPS: usize = 16;
     let mut out = Vec::with_capacity(stops.len() * STEPS);

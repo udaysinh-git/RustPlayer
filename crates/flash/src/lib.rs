@@ -12,6 +12,7 @@ mod graphics;
 mod input;
 mod layout;
 mod loader;
+mod raster;
 mod scene;
 mod shapes;
 mod sound;
@@ -38,7 +39,7 @@ pub fn paint_shape(shape: &rp_swf::Shape, width: u32, height: u32, scale: f32, o
     let mut pixels = tiny_skia::Pixmap::new(width, height)?;
     let view = Transform::from_row(scale / TWIPS, 0.0, 0.0, scale / TWIPS, origin.0, origin.1);
     let drawing = shapes::Drawing::new(shape, &|_| None);
-    drawing.draw(&mut pixels.as_mut(), view, rp_swf::ColorTransform::default(), None, &[]);
+    drawing.draw(&mut pixels.as_mut(), view);
     Some(pixels.take())
 }
 

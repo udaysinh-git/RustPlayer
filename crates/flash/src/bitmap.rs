@@ -58,7 +58,7 @@ impl Look {
     }
 }
 
-type Rgba = [u8; 4];
+pub type Rgba = [u8; 4];
 
 impl Surface {
     pub fn from_image(image: rp_swf::Image) -> Option<Picture> {
@@ -124,9 +124,58 @@ fn unmultiply([r, g, b, a]: Rgba) -> u32 {
     u32::from_be_bytes([a, part(r), part(g), part(b)])
 }
 
-fn over(below: Rgba, above: Rgba) -> Rgba {
-    let left = 255 - above[3] as u32;
-    std::array::from_fn(|i| (above[i] as u32 + (below[i] as u32 * left + 127) / 255).min(255) as u8)
+/// A pixel with room above each channel, so that one multiplication does all
+/// four of them.
+#[derive(Clone, Copy)]
+pub struct Wide(u64);
+
+impl Wide {
+    const LOW: u64 = 0x00FF_00FF_00FF_00FF;
+    const HALF: u64 = 0x0080_0080_0080_0080;
+    const ONE: u64 = 0x0001_0001_0001_0001;
+
+    #[inline(always)]
+    pub fn new(pixel: Rgba) -> Self {
+        let n = u32::from_le_bytes(pixel) as u64;
+        let n = (n | n << 16) & 0x0000_FFFF_0000_FFFF;
+        Self((n | n << 8) & Self::LOW)
+    }
+
+    #[inline(always)]
+    pub fn pixel(self) -> Rgba {
+        let n = (self.0 | self.0 >> 8) & 0x0000_FFFF_0000_FFFF;
+        ((n | n >> 16) as u32).to_le_bytes()
+    }
+
+    #[inline(always)]
+    pub fn alpha(self) -> u32 {
+        (self.0 >> 48) as u32
+    }
+
+    /// `part` out of 255 of it.
+    #[inline(always)]
+    pub fn share(self, part: u32) -> Self {
+        let n = self.0 * part as u64 + Self::HALF;
+        Self((n + (n >> 8 & Self::LOW)) >> 8 & Self::LOW)
+    }
+
+    /// Mixes two colours: `part` of 256 of the second.
+    #[inline(always)]
+    pub fn mix(self, other: Self, part: u32) -> Self {
+        Self((self.0 * (256 - part as u64) + other.0 * part as u64 + Self::HALF) >> 8 & Self::LOW)
+    }
+
+    #[inline(always)]
+    pub fn over(self, below: Self) -> Self {
+        let n = self.0 + below.share(255 - self.alpha()).0;
+        // Colours brighter than their alpha allows could add up to too much.
+        Self((n | ((n >> 8 & Self::ONE) * 255)) & Self::LOW)
+    }
+}
+
+#[inline(always)]
+pub fn over(below: Rgba, above: Rgba) -> Rgba {
+    Wide::new(above).over(Wide::new(below)).pixel()
 }
 
 fn recolor(pixel: Rgba, color: ColorTransform) -> Rgba {
@@ -156,7 +205,10 @@ struct Line {
 impl Line {
     fn new(length: u32, size: u32, scale: f32, start: f32, smooth: bool) -> Self {
         let at = |n: u32| (n as f32 + 0.5 - start) / scale;
-        let mut inside = (0..length).filter(|n| (0.0..size as f32).contains(&at(*n)));
+        // Look no further than one pixel around where it should be.
+        let ends = [start, start + size as f32 * scale];
+        let near = (ends[0].min(ends[1]) - 1.0).max(0.0) as u32..((ends[0].max(ends[1]) + 2.0).max(0.0) as u32).min(length);
+        let mut inside = near.filter(|n| (0.0..size as f32).contains(&at(*n)));
         let from = inside.next();
         let last = size as i32 - 1;
         let place = |n: u32| {
@@ -174,8 +226,9 @@ impl Line {
 }
 
 /// Mixes two colours: `part` of 256 of the second.
-fn mix(a: Rgba, b: Rgba, part: u32) -> Rgba {
-    std::array::from_fn(|i| ((a[i] as u32 * (256 - part) + b[i] as u32 * part + 128) >> 8) as u8)
+#[inline(always)]
+pub fn mix(a: Rgba, b: Rgba, part: u32) -> Rgba {
+    Wide::new(a).mix(Wide::new(b), part).pixel()
 }
 
 /// Draws a picture that is not rotated, which is much faster than the general
@@ -1083,6 +1136,19 @@ mod tests {
             *pixel = premultiply(if n % 3 == 0 { n | 0xFF00_0000 } else { n });
         }
         picture
+    }
+
+    #[test]
+    fn wide_pixels_round_like_single_channels() {
+        let (a, b) = ([200, 3, 90, 210], [17, 255, 128, 254]);
+        for part in 0..=255u32 {
+            let shared = a.map(|n: u8| ((n as u32 * part + 127) / 255) as u8);
+            assert_eq!(Wide::new(a).share(part).pixel(), shared);
+            let mixed = std::array::from_fn(|i| ((a[i] as u32 * (256 - part) + b[i] as u32 * part + 128) >> 8) as u8);
+            assert_eq!(mix(a, b, part), mixed);
+        }
+        assert_eq!(over(b, a), [203, 48, 113, 255]);
+        assert_eq!(over([255; 4], [255, 0, 0, 10]), [255, 245, 245, 255]);
     }
 
     #[test]
