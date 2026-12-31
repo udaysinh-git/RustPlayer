@@ -43,6 +43,8 @@ CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares thei
 
 RustPlayer Studio is for making Flash games. Today it is a code editor that checks your ActionScript 3 while you type and plays the game when you press Ctrl+Enter. Errors, also those from a running game, lead to their line. Drawing and animating come next; [the plan](docs/studio.md) has the order.
 
+![The studio with the code of an example game](docs/studio.png)
+
 - [x] Compile ActionScript 3 into a SWF file (`rustplayer build`)
 - [x] Studio window with a code editor and a play button (`rustplayer-studio`)
 - [ ] Images and sounds
@@ -63,6 +65,8 @@ Each system needs its own engine, so they are added one at a time.
 ## Try it
 
 There are no releases yet. Open the latest successful run on the [Actions page](https://github.com/udaysinh-git/RustPlayer/actions/workflows/ci.yml) while signed in to GitHub, and download `rustplayer-Windows` or `rustplayer-Linux`. To build it yourself, run `cargo build --release`.
+
+For the studio, run `rustplayer-studio` from the same download and keep it in one folder with `rustplayer`, which plays the games.
 
 ```
 rustplayer game.swf                 play a file

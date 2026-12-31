@@ -60,6 +60,8 @@ grep -q 'oops oops' "$work/dodge/Dodge.as" || { echo "What was typed was not sav
 kill -0 "$studio"
 # Without a project it shows the start page.
 kill "$studio"
+wait "$studio" || true
+while xdotool search --name "RustPlayer Studio" >/dev/null 2>&1; do sleep 0.2; done
 "$programs/rustplayer-studio" 2>>"$work/log" &
 main=$(window "RustPlayer Studio")
 xdotool windowmove "$main" 0 0 windowsize "$main" 1280 800
