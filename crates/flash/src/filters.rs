@@ -303,7 +303,10 @@ pub fn reach(filter: &Filter) -> f32 {
 /// Changes a layer. The scales say how large a pixel of the object is on it.
 pub fn apply(layer: &mut Pixmap, filter: &Filter, scale_x: f32, scale_y: f32) {
     match filter {
-        Filter::Blur { x, y, quality } => blur(layer, x * scale_x, y * scale_y, *quality),
+        Filter::Blur { x, y, quality } => {
+            let width = layer.width() as usize;
+            blur(layer.data_mut().as_chunks_mut::<4>().0, width, x * scale_x, y * scale_y, *quality);
+        }
         Filter::ColorMatrix(m) => {
             for pixel in layer.data_mut().as_chunks_mut::<4>().0 {
                 let alpha = pixel[3].max(1) as f32;
@@ -340,18 +343,17 @@ pub fn apply(layer: &mut Pixmap, filter: &Filter, scale_x: f32, scale_y: f32) {
             quality,
             ..
         } => {
-            let mut shadow = layer.clone();
-            if *inner {
-                // An inner shadow comes from what is outside the object.
-                shadow.data_mut().as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255 - p[3]);
-            }
-            for pixel in shadow.data_mut().as_chunks_mut::<4>().0 {
-                *pixel = [0, 0, 0, pixel[3]];
-            }
-            blur(&mut shadow, x * scale_x, y * scale_y, *quality);
-            for pixel in shadow.data_mut().as_chunks_mut::<4>().0 {
-                let alpha = pixel[3] as f32 * strength;
-                let alpha = alpha.min(255.0) * color[3] as f32 / 255.0;
+            let Some(mut shadow) = Pixmap::new(layer.width(), layer.height()) else { return };
+            // An inner shadow comes from what is outside the object.
+            let flip = if *inner { 255 } else { 0 };
+            let pixels = layer.data().as_chunks::<4>().0;
+            let mut shade: Vec<[u8; 1]> = pixels.iter().map(|p| [p[3] ^ flip]).collect();
+            blur(&mut shade, layer.width() as usize, x * scale_x, y * scale_y, *quality);
+            for (pixel, [shade]) in shadow.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&shade) {
+                if *shade == 0 {
+                    continue;
+                }
+                let alpha = (*shade as f32 * strength).min(255.0) * color[3] as f32 / 255.0;
                 let part = |c: u8| (c as f32 * alpha / 255.0) as u8;
                 *pixel = [part(color[0]), part(color[1]), part(color[2]), alpha as u8];
             }
@@ -374,47 +376,155 @@ pub fn apply(layer: &mut Pixmap, filter: &Filter, scale_x: f32, scale_y: f32) {
 }
 
 /// Flash blurs by averaging along rows and columns, once per quality step.
-fn blur(layer: &mut Pixmap, x: f32, y: f32, quality: u8) {
-    let (width, height) = (layer.width() as usize, layer.height() as usize);
+fn blur<const N: usize>(data: &mut [[u8; N]], width: usize, x: f32, y: f32, quality: u8) {
     let size = |n: f32| if n > 1.0 { n.min(MAX_BLUR).round() as usize } else { 0 };
     let (x, y) = (size(x), size(y));
-    let data = layer.data_mut().as_chunks_mut::<4>().0;
-    let mut line = Vec::new();
+    let mut copy = Vec::new();
     for _ in 0..quality.clamp(1, 15) {
         if x > 1 {
-            for row in data.chunks_exact_mut(width) {
-                line.clear();
-                line.extend_from_slice(row);
-                average(&line, x, |i, pixel| row[i] = pixel);
-            }
+            data.chunks_exact_mut(width).for_each(|row| blur_row(row, x, &mut copy));
         }
         if y > 1 {
-            for column in 0..width {
-                line.clear();
-                line.extend((0..height).map(|r| data[r * width + column]));
-                average(&line, y, |i, pixel| data[i * width + column] = pixel);
+            blur_columns(data, width, y, &mut copy);
+        }
+    }
+}
+
+/// A sum of whole numbers divided by how many there are, rounded down. The
+/// extra bit makes up for rounding in the multiplication.
+fn share(sum: u32, part: f32) -> u8 {
+    (sum as f32 * part + 0.001) as u8
+}
+
+fn blur_row<const N: usize>(row: &mut [[u8; N]], size: usize, copy: &mut Vec<[u8; N]>) {
+    // Nothing lies beyond the ends.
+    copy.clear();
+    copy.resize(size / 2, [0; N]);
+    copy.extend_from_slice(row);
+    copy.resize(row.len() + size + size / 2, [0; N]);
+    let mut sum = [0u32; N];
+    for pixel in &copy[..size] {
+        (0..N).for_each(|i| sum[i] += pixel[i] as u32);
+    }
+    let part = 1.0 / size as f32;
+    for ((out, old), new) in row.iter_mut().zip(&*copy).zip(&copy[size..]) {
+        (0..N).for_each(|i| {
+            out[i] = share(sum[i], part);
+            sum[i] = sum[i] + new[i] as u32 - old[i] as u32;
+        });
+    }
+}
+
+/// Goes row by row with a sum for each column, which suits memory better.
+fn blur_columns<const N: usize>(
+    data: &mut [[u8; N]],
+    width: usize,
+    size: usize,
+    copy: &mut Vec<[u8; N]>,
+) {
+    copy.clear();
+    copy.extend_from_slice(data);
+    let before = size / 2;
+    let after = size - before;
+    let mut sums = vec![[0u32; N]; width];
+    for row in copy.chunks_exact(width).take(after) {
+        for (sum, pixel) in sums.iter_mut().zip(row) {
+            (0..N).for_each(|i| sum[i] += pixel[i] as u32);
+        }
+    }
+    let part = 1.0 / size as f32;
+    let old_row = |at: usize| copy.get(at * width..(at + 1) * width);
+    for (y, row) in data.chunks_exact_mut(width).enumerate() {
+        for (out, sum) in row.iter_mut().zip(&sums) {
+            (0..N).for_each(|i| out[i] = share(sum[i], part));
+        }
+        if let Some(new) = old_row(y + after) {
+            for (sum, pixel) in sums.iter_mut().zip(new) {
+                (0..N).for_each(|i| sum[i] += pixel[i] as u32);
+            }
+        }
+        if let Some(old) = y.checked_sub(before).and_then(old_row) {
+            for (sum, pixel) in sums.iter_mut().zip(old) {
+                (0..N).for_each(|i| sum[i] -= pixel[i] as u32);
             }
         }
     }
 }
 
-fn average(line: &[[u8; 4]], size: usize, mut out: impl FnMut(usize, [u8; 4])) {
-    let before = size / 2;
-    let after = size - before;
-    let mut sum = [0u32; 4];
-    let change = |sum: &mut [u32; 4], index: Option<usize>, add: bool| {
-        if let Some(pixel) = index.and_then(|i| line.get(i)) {
-            for (total, value) in sum.iter_mut().zip(pixel) {
-                *total = if add { *total + *value as u32 } else { *total - *value as u32 };
-            }
-        }
+/// What an object with filters looked like last time. Filters are slow and most
+/// objects look the same for many frames.
+pub struct Painted {
+    before: Pixmap,
+    after: Pixmap,
+    filters: Vec<Filter>,
+    zoom: f32,
+}
+
+/// Applies all filters to a layer, or finds the result of doing so before.
+pub fn apply_all<'a>(
+    kept: &'a mut Option<Box<Painted>>,
+    layer: Pixmap,
+    filters: &[Filter],
+    zoom: f32,
+) -> &'a Pixmap {
+    let same = |old: &Painted| {
+        old.zoom == zoom
+            && old.filters == filters
+            && old.before.width() == layer.width()
+            && old.before.data() == layer.data()
     };
-    for i in 0..after {
-        change(&mut sum, Some(i), true);
+    if !kept.as_deref().is_some_and(same) {
+        let mut after = layer.clone();
+        for filter in filters {
+            apply(&mut after, filter, zoom, zoom);
+        }
+        *kept = None;
+        return &kept
+            .insert(Box::new(Painted { before: layer, after, filters: filters.to_vec(), zoom }))
+            .after;
     }
-    for i in 0..line.len() {
-        out(i, sum.map(|s| (s / size as u32) as u8));
-        change(&mut sum, Some(i + after), true);
-        change(&mut sum, i.checked_sub(before), false);
+    let old = kept.get_or_insert_with(|| {
+        Box::new(Painted { before: layer.clone(), after: layer, filters: Vec::new(), zoom })
+    });
+    &old.after
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plain way to do it.
+    fn average(line: &[u8], size: usize) -> Vec<u8> {
+        let at = |i: isize| usize::try_from(i).ok().and_then(|i| line.get(i)).copied();
+        let (before, after) = ((size / 2) as isize, (size - size / 2) as isize);
+        let sum = |i: isize| (i - before..i + after).filter_map(at).map(u32::from).sum::<u32>();
+        (0..line.len() as isize).map(|i| (sum(i) / size as u32) as u8).collect()
+    }
+
+    #[test]
+    fn blur_averages_neighbours() {
+        let line: Vec<u8> = (0..300u32).map(|n| (n * n * 7 % 256) as u8).collect();
+        for size in [2, 3, 7, 64, 255] {
+            let expected = average(&line, size);
+            let mut row: Vec<[u8; 1]> = line.iter().map(|n| [*n]).collect();
+            blur(&mut row, 300, size as f32, 0.0, 1);
+            assert_eq!(row.as_flattened(), expected);
+            let mut column: Vec<[u8; 1]> = line.iter().map(|n| [*n]).collect();
+            blur(&mut column, 1, 0.0, size as f32, 1);
+            assert_eq!(column.as_flattened(), expected);
+        }
+    }
+
+    #[test]
+    fn filters_run_again_after_a_change() {
+        let mut kept = None;
+        let mut layer = Pixmap::new(9, 9).unwrap();
+        let filters = [Filter::Blur { x: 3.0, y: 3.0, quality: 1 }];
+        assert_eq!(apply_all(&mut kept, layer.clone(), &filters, 1.0).data()[160], 0);
+        layer.data_mut()[160..164].fill(255);
+        let blurred = apply_all(&mut kept, layer.clone(), &filters, 1.0).data()[160];
+        assert!(blurred > 0 && blurred < 255);
+        assert_eq!(apply_all(&mut kept, layer.clone(), &filters, 1.0).data()[160], blurred);
+        assert_eq!(apply_all(&mut kept, layer, &[], 1.0).data()[160], 255);
     }
 }

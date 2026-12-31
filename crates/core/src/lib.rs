@@ -1,5 +1,7 @@
 //! The interface every engine implements, so the app can run any of them.
 
+pub mod meter;
+
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,10 @@ pub trait Machine {
     fn size(&self) -> (usize, usize);
     fn frame_rate(&self) -> f64;
     fn run_frame(&mut self, input: &Input) -> Result<()>;
+    /// Runs a frame that will not be shown, to catch up after slow ones.
+    fn skip_frame(&mut self, input: &Input) -> Result<()> {
+        self.run_frame(input)
+    }
     /// Handles input between two frames, for games that care about its order.
     fn handle_input(&mut self, _input: &Input) -> Result<()> {
         Ok(())

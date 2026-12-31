@@ -19,6 +19,7 @@ use crate::geom::{apply_bounds, concat, invert};
 use crate::graphics::Canvas;
 use crate::loader::{Load, Saves};
 use crate::shapes::{Drawing, Paint, Part, merge, transform};
+use crate::filters::Painted;
 use crate::sound::{self, Mixer, Track};
 use crate::time::Timer;
 
@@ -318,6 +319,8 @@ pub struct Node {
     pub button: Option<Box<Button>>,
     pub blend: &'static str,
     pub filters: Vec<Filter>,
+    /// What the filters made of it last time.
+    pub painted: RefCell<Option<Box<Painted>>>,
     /// Shows only this part: left, top, width and height in twips.
     pub scroll: Option<[f32; 4]>,
     /// The part that stretches when the object is scaled: left, top, right and
@@ -540,6 +543,7 @@ impl Player {
             button: None,
             blend: "normal",
             filters: Vec::new(),
+            painted: RefCell::new(None),
             scroll: None,
             grid: None,
             hit_area: None,

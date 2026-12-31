@@ -1,10 +1,12 @@
 //! Objects, classes and property access.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
+
+use rp_core::meter;
 
 use crate::abc::{self, Abc, Namespaces, Trait, TraitKind};
 use crate::builtins::xml;
@@ -62,13 +64,18 @@ pub struct PropName {
     pub attribute: bool,
     /// `*`, used by XML.
     pub any: bool,
-    /// The table this name was last found in, and where.
-    cache: Cell<(u32, Prop)>,
+    /// The tables this name was last found in, and where.
+    cache: Cell<[(u32, Prop); 2]>,
 }
 
 impl PropName {
     pub fn new(ns: Rc<[Ns]>, key: Key) -> Self {
-        Self { ns, key, attribute: false, any: false, cache: Cell::new((0, Prop::Slot(0, false))) }
+        Self { ns, key, attribute: false, any: false, cache: Cell::new([(0, Prop::Slot(0, false)); 2]) }
+    }
+
+    /// Where this name is in a table it was found in before.
+    fn known(&self, table: u32) -> Option<Prop> {
+        self.cache.get().iter().find(|(id, _)| *id == table).map(|(_, prop)| *prop)
     }
 
     pub fn public(name: &str) -> Self {
@@ -100,6 +107,13 @@ pub struct Name {
     /// Set when nothing has to come from the stack.
     pub fixed: Option<PropName>,
     kind: Cell<Option<Kind>>,
+}
+
+impl Name {
+    /// The class with this name is known to exist.
+    pub fn is_resolved(&self) -> bool {
+        self.kind.get().is_some()
+    }
 }
 
 /// What a typed variable accepts.
@@ -277,7 +291,8 @@ pub struct Unit {
     pub names: Vec<Name>,
     pub namespaces: Vec<Ns>,
     pub domain: usize,
-    pub code: RefCell<HashMap<u32, Rc<crate::interp::Decoded>>>,
+    /// Code of each method that has run.
+    pub code: Vec<OnceCell<Box<crate::interp::Decoded>>>,
     pub activations: RefCell<HashMap<(u32, u32), Rc<VTable>>>,
     /// Global object of each script once it has started.
     pub globals: RefCell<Vec<Option<Obj>>>,
@@ -335,7 +350,8 @@ pub struct Vm {
     ns_ids: HashMap<(NsKind, Str), Ns>,
     pub ns_names: Vec<(NsKind, Str)>,
     next_private: u32,
-    next_table: u32,
+    /// Goes up whenever a class or another table of properties is made.
+    pub next_table: u32,
     /// State of the player that owns this engine.
     pub host: Box<dyn Any>,
     pub hooks: Option<HostHooks>,
@@ -627,8 +643,7 @@ impl Vm {
     // ----- Property access -----
 
     fn find(&self, vt: &VTable, name: &PropName) -> Option<Prop> {
-        let (id, prop) = name.cache.get();
-        if id == vt.id {
+        if let Some(prop) = name.known(vt.id) {
             return Some(prop);
         }
         let Key::Str(text) = &name.key else { return None };
@@ -636,7 +651,7 @@ impl Vm {
             return None;
         }
         let prop = vt.find(&name.ns, text)?;
-        name.cache.set((vt.id, prop));
+        name.cache.set([(vt.id, prop), name.cache.get()[0]]);
         Some(prop)
     }
 
@@ -650,10 +665,7 @@ impl Vm {
     pub fn get_property(&mut self, target: &Value, name: &PropName) -> Res<Value> {
         if let Value::Object(o) = target {
             let object = self.get(*o);
-            let (id, prop) = name.cache.get();
-            if id == object.vt.id
-                && let Prop::Slot(slot, _) = prop
-            {
+            if let Some(Prop::Slot(slot, _)) = name.known(object.vt.id) {
                 return Ok(object.slots[slot as usize].clone());
             }
         }
@@ -1076,6 +1088,7 @@ impl Vm {
             return Err(self.stack_overflow());
         }
         self.depth += 1;
+        let _span = if meter::is_on() { self.measure(func) } else { None };
         let result = match &func.code {
             Code::Native(code) => code(self, this, args),
             Code::Abc(unit, method) => {
@@ -1087,6 +1100,20 @@ impl Vm {
         };
         self.depth -= 1;
         result
+    }
+
+    /// Times a call, for finding out why a game is slow.
+    #[cold]
+    fn measure(&self, func: &Func) -> Option<meter::Span> {
+        let key = match &func.code {
+            Code::Native(code) => (*code as usize, 0),
+            Code::Abc(unit, method) => (Rc::as_ptr(unit) as usize, *method),
+        };
+        meter::function(key, || {
+            let class = func.class.map(|c| format!("{}/", self.qualified_name(c)));
+            let kind = if matches!(func.code, Code::Native(_)) { "built in " } else { "" };
+            format!("{kind}{}{}", class.unwrap_or_default(), &*func.name)
+        })
     }
 
     fn stack_overflow(&mut self) -> Throw {
@@ -1169,15 +1196,14 @@ impl Vm {
     fn definition(&self, domain: usize, name: &PropName) -> Option<Definition> {
         let Key::Str(text) = &name.key else { return None };
         // Parents come first: a loaded file cannot replace existing classes.
-        let mut chain = vec![domain];
-        while let Some(parent) = self.domains[chain[chain.len() - 1]].parent {
-            chain.push(parent);
+        if let Some(parent) = self.domains[domain].parent
+            && let Some(found) = self.definition(parent, name)
+        {
+            return Some(found);
         }
-        chain.iter().rev().find_map(|d| {
-            let found = self.domains[*d].names.get(text)?;
-            let wanted = |ns: &Ns| name.ns.contains(ns) || (name.ns.is_empty() && *ns == PUBLIC);
-            found.iter().find(|(ns, _)| wanted(ns)).map(|(_, d)| d.clone())
-        })
+        let found = self.domains[domain].names.get(text)?;
+        let wanted = |ns: &Ns| name.ns.contains(ns) || (name.ns.is_empty() && *ns == PUBLIC);
+        found.iter().find(|(ns, _)| wanted(ns)).map(|(_, d)| d.clone())
     }
 
     /// Finds the global object that defines a name, starting its script if needed.
@@ -1268,16 +1294,18 @@ impl Vm {
                 kind: Cell::new(None),
             });
         }
-        let unit = Rc::new(Unit {
+        let mut unit = Unit {
             globals: RefCell::new(vec![None; abc.scripts.len()]),
             classes: RefCell::new(vec![None; abc.classes.len()]),
             abc,
             names,
             namespaces,
             domain,
-            code: RefCell::default(),
+            code: vec![],
             activations: RefCell::default(),
-        });
+        };
+        unit.code.resize_with(unit.abc.methods.len(), OnceCell::new);
+        let unit = Rc::new(unit);
         self.units.push(unit.clone());
         for (index, script) in unit.abc.scripts.iter().enumerate() {
             for item in &script.traits {
@@ -1820,6 +1848,7 @@ impl Vm {
             (_, Value::Undefined | Value::Null) => Value::Null,
             (Kind::Str, _) => Value::Str(self.to_str(&value)?),
             (Kind::Object, _) => value,
+            (Kind::Class(id), Value::Object(o)) if self.get(*o).vt.class == id => value,
             (Kind::Class(id), _) => {
                 if self.is_type(&value, id) {
                     return Ok(value);
