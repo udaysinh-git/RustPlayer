@@ -34,7 +34,8 @@ best() {
     row="| $name"
     for player in "${players[@]}"; do
       case $name in
-        picture | scaled | shapes) row+=" | $(best "$player" shot "$work/$name.swf" "$work/out.png" 120)" ;;
+        shapes) row+=" | $(best "$player" shot "$work/$name.swf" "$work/out.png" 20)" ;;
+        picture | scaled) row+=" | $(best "$player" shot "$work/$name.swf" "$work/out.png" 120)" ;;
         *) row+=" | $(best "$player" trace "$work/$name.swf" 1)" ;;
       esac
     done
