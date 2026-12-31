@@ -342,6 +342,9 @@ pub struct Vm {
     /// Domain of the script code being run.
     pub current_domain: usize,
     pub random: u64,
+    /// Where the last error went through, and that error.
+    pub trace: Vec<String>,
+    pub traced: Option<Obj>,
     pub xml: xml::Arena,
     /// Names given to classes for saving them.
     pub aliases: Vec<(Str, ClassId)>,
@@ -397,6 +400,8 @@ impl Vm {
             domain_memory: None,
             current_domain: 0,
             random: 0x9E37_79B9_7F4A_7C15,
+            trace: Vec::new(),
+            traced: None,
             xml: xml::Arena::default(),
             aliases: Vec::new(),
             steps: 0,
@@ -473,10 +478,20 @@ impl Vm {
     pub fn describe(&mut self, error: Throw) -> String {
         match error {
             Throw::Fatal(text) => text,
-            Throw::Value(value) => match self.to_str(&value) {
-                Ok(text) => text.to_string(),
-                Err(_) => "unknown script error".into(),
-            },
+            Throw::Value(value) => {
+                // Making the text can run scripts, which could fail too.
+                let trace = std::mem::take(&mut self.trace);
+                let is_it = value.object() == self.traced;
+                let mut text = match self.to_str(&value) {
+                    Ok(text) => text.to_string(),
+                    Err(_) => "unknown script error".into(),
+                };
+                for place in trace.iter().filter(|_| is_it) {
+                    text.push('\n');
+                    text.push_str(place);
+                }
+                text
+            }
         }
     }
 

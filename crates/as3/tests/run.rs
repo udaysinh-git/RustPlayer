@@ -181,6 +181,21 @@ fn inherited_members() {
 }
 
 #[test]
+fn errors_know_their_line() {
+    let text = "function a() {\n  var x = null;\n  x.y = 1;\n}\nfunction b() {\n  a();\n}\ntry { b() } catch (e) { }\n\nb();\n";
+    let code = compile(&[source("Test.as", text)]).unwrap();
+    let mut vm = Vm::new();
+    let constants = builtins::constants(&mut vm);
+    vm.publish(builtins::FUNCTIONS, &constants);
+    let domain = vm.new_domain(0);
+    let unit = vm.load_abc(&code, domain).unwrap_or_else(|_| panic!("loads"));
+    let Err(error) = vm.run_unit(&unit) else { panic!("this fails") };
+    let error = vm.describe(error);
+    let places: Vec<&str> = error.lines().skip(1).filter_map(|line| line.rsplit_once('(')).map(|(_, p)| p).collect();
+    assert_eq!(places, ["Test.as:3)", "Test.as:6)", "Test.as:10)"], "{error}");
+}
+
+#[test]
 fn mistakes_have_a_place() {
     let problems = compile(&[source("A.as", "var a = 1;\nbreak;\n"), source("B.as", "class B {\n  var x:int = ;\n}")]);
     let problems = problems.unwrap_err();

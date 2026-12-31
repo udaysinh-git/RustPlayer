@@ -22,6 +22,17 @@ pub struct Decoded {
     sites: Vec<Site>,
     locals: usize,
     traits: Vec<Trait>,
+    /// Name of the source file, if the script says so.
+    file: u32,
+    /// Where each line of source starts, in order of position.
+    lines: Vec<(u32, u32)>,
+}
+
+impl Decoded {
+    fn line(&self, offset: u32) -> Option<u32> {
+        let next = self.lines.partition_point(|(at, _)| *at <= offset);
+        next.checked_sub(1).map(|at| self.lines[at].1)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +100,7 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
     // Taken from the end, so the start of the function becomes instruction 0.
     work.push(0);
     let mut jumps = Vec::new();
+    let (mut file, mut lines) = (0, Vec::new());
     while let Some(start) = work.pop() {
         let mut r = Reader { data: &body.code, pos: start as usize };
         if at.contains_key(&start) {
@@ -164,6 +176,11 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
             if first.max(second) >= body.locals.max(1) {
                 return Err("a script uses a local variable that does not exist".into());
             }
+            match code {
+                0xF0 => lines.push((offset, op.a)),
+                0xF1 => file = op.a,
+                _ => {}
+            }
             // Labels and notes for debuggers do nothing.
             if matches!(code, 0x01 | 0x02 | 0x09 | 0xEF..=0xF3) {
                 continue;
@@ -185,6 +202,7 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
             sites.push(Site { name, found: RefCell::new(None) });
         }
     }
+    lines.sort_unstable();
     let find = |offset: u32| at.get(&offset).copied().unwrap_or(0);
     for jump in jumps {
         ops[jump].a = find(ops[jump].a);
@@ -224,6 +242,8 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
         sites,
         locals: body.locals as usize,
         traits: body.traits.clone(),
+        file,
+        lines,
     })
 }
 
@@ -368,7 +388,11 @@ impl Vm {
                             break;
                         }
                     }
-                    let Some(target) = target else { break Err(Throw::Value(error)) };
+                    let Some(target) = target else {
+                        self.trace_error(&error, func, unit, code, offset);
+                        break Err(Throw::Value(error));
+                    };
+                    self.trace.clear();
                     frame.pc = target as usize;
                     frame.stack.clear();
                     frame.scopes.clear();
@@ -390,6 +414,26 @@ impl Vm {
             self.spare_scopes.push(scopes);
         }
         result
+    }
+
+    /// Notes where an error went through, for scripts that know their lines.
+    fn trace_error(&mut self, error: &Value, func: &Func, unit: &Unit, code: &Decoded, offset: u32) {
+        let object = error.object();
+        if object != self.traced {
+            // The one before was dealt with outside of scripts.
+            self.trace.clear();
+            self.traced = object;
+        }
+        if self.trace.len() < 20
+            && let Some(line) = code.line(offset)
+            && let Some(file) = unit.abc.strings.get(code.file as usize)
+        {
+            let place = match func.class {
+                Some(class) => format!("{}/{}", self.qualified_name(class), &*func.name),
+                None => func.name.to_string(),
+            };
+            self.trace.push(format!("    at {place} ({file}:{line})"));
+        }
     }
 
     pub fn matches(&self, value: &Value, kind: Kind) -> bool {

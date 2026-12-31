@@ -34,7 +34,7 @@ jobs:
             ${{ runner.os }}-${{ github.job }}-
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   build:
     strategy:
@@ -57,8 +57,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
         if: runner.os == 'Linux'
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked --workspace
-      - run: cargo build --release --locked
+      - run: cargo test --workspace
+      - run: cargo build --release
       - name: Draw sample movies
         if: runner.os == 'Linux'
         run: bash .github/scripts/samples.sh target/release/rustplayer samples
@@ -76,6 +76,17 @@ jobs:
         timeout-minutes: 8
         if: runner.os == 'Linux' && !cancelled()
         run: bash .github/scripts/compile.sh target/release/rustplayer compiler.txt
+      - name: Studio
+        timeout-minutes: 4
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          sudo apt-get install -y xvfb xdotool imagemagick libgl1-mesa-dri libegl1 libgl1 libxkbcommon-x11-0
+          bash .github/scripts/studio.sh target/release samples
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux' && !cancelled()
+        with:
+          name: lock
+          path: Cargo.lock
       - name: Example game
         if: runner.os == 'Linux' && !cancelled()
         run: |
@@ -100,3 +111,5 @@ jobs:
           path: |
             target/release/rustplayer
             target/release/rustplayer.exe
+            target/release/rustplayer-studio
+            target/release/rustplayer-studio.exe

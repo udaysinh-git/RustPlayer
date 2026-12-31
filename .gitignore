@@ -1,4 +1,7 @@
 /target
+
+# What the studio makes
+out/
 *.pdb
 
 # Game files are copyrighted by their authors, keep them out of the repo
