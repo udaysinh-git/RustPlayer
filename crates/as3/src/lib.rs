@@ -94,6 +94,8 @@ fn compile_here(sources: &[Source]) -> Result<Vec<u8>, Vec<Problem>> {
 pub struct Outline {
     /// Package and name of its first public class.
     pub class: Option<String>,
+    /// True if that class extends another one.
+    pub has_base: bool,
     pub package: String,
     /// Such as `flash.display.Sprite` or `flash.display.*`.
     pub imports: Vec<String>,
@@ -111,6 +113,7 @@ fn outline_here(source: &Source) -> Result<Outline, Problem> {
     let file = parser::parse(&source.text).map_err(|fault| problem(source, fault))?;
     let words = lexer::words(&source.text);
     let class = file.classes.iter().find(|c| c.in_package).or(file.classes.first());
+    let has_base = class.is_some_and(|c| c.base.is_some());
     let class = class.map(|c| {
         if c.in_package && !file.package.is_empty() {
             format!("{}.{}", file.package, c.name)
@@ -118,5 +121,5 @@ fn outline_here(source: &Source) -> Result<Outline, Problem> {
             c.name.clone()
         }
     });
-    Ok(Outline { class, package: file.package, imports: file.imports, words, settings: file.settings })
+    Ok(Outline { class, has_base, package: file.package, imports: file.imports, words, settings: file.settings })
 }

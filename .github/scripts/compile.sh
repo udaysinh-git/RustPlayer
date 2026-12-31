@@ -24,11 +24,31 @@ fetch() {
 fetch || fetch || fetch
 cd tests/tests/swfs
 
+# In the original files the main timeline makes an object of a Test that is not a
+# movie itself. Print a class that does the same.
+starter() {
+  local call="new Test()" needs
+  needs=$(grep -oE 'function Test ?\([^)]*' "$1" | head -1 | cut -d'(' -f2)
+  case $needs in
+    "" | *=*) ;;
+    *tage*) call="new Test(stage)" ;;
+    *) call="new Test(this)" ;;
+  esac
+  local name
+  name=$(grep -oE 'public static function (run|test) ?\(\)' "$1" | head -1 | grep -oE 'run|test') &&
+    call="Test.$name()"
+  echo "package { import flash.display.MovieClip; public class Start extends MovieClip { public function Start() { $call } } }"
+}
+
 check() {
-  local dir=$1 out why frames
+  local dir=$1 out why frames main=Test.as
   out=$(mktemp)
   frames=$(sed -n 's/^num_\(ticks\|frames\) *= *\([0-9]*\).*/\2/p' "$dir/test.toml" | head -1)
-  if ! timeout 20 "$player" build "$dir/Test.as" "$out.swf" >"$out" 2>&1; then
+  if grep -qE 'class Test\b' "$dir/Test.as" && ! grep -qE 'class Test +extends' "$dir/Test.as"; then
+    main=Start.as
+    starter "$dir/Test.as" >"$dir/$main"
+  fi
+  if ! timeout 20 "$player" build "$dir/$main" "$out.swf" >"$out" 2>&1; then
     echo "BUILD $dir | $(head -c 300 "$out" | tr '\n' ' ')"
   else
     timeout -k 2 20 "$player" trace "$out.swf" "${frames:-1}" >"$out" 2>"$out.err" || true
@@ -42,7 +62,7 @@ check() {
   fi
   rm -f "$out" "$out.err" "$out.swf"
 }
-export -f check
+export -f check starter
 ulimit -v 4000000
 export player
 

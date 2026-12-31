@@ -11,6 +11,12 @@ use crate::tree::*;
 const AS3: &str = "http://adobe.com/AS3/2006/builtin";
 const VECTOR: &str = "__AS3__.vec";
 
+/// Namespaces that come with the player: where they are and what they stand for.
+const BUILT_IN_SPACES: [(&str, &str, &str); 2] = [
+    ("flash.utils", "flash_proxy", "http://www.adobe.com/2006/actionscript/flash/proxy"),
+    ("flash.utils", "object_proxy", "http://www.adobe.com/2006/actionscript/flash/objectproxy"),
+];
+
 /// Classes the player has in no package.
 const TOP_CLASSES: [&str; 30] = [
     "ArgumentError", "Array", "Boolean", "Class", "Date", "DefinitionError", "Error", "EvalError", "Function",
@@ -62,6 +68,8 @@ struct Known {
 struct Program {
     abc: Abc,
     classes: HashMap<Name, Known>,
+    /// Namespaces declared in the source.
+    spaces: HashMap<Name, u32>,
     faults: Vec<(usize, Fault)>,
 }
 
@@ -78,12 +86,18 @@ struct Scope {
     namespaces: Vec<u32>,
     /// All of `namespaces` as one constant.
     set: u32,
+    /// For what comes after `super.`: these and those of the base classes.
+    super_set: u32,
+    /// Namespaces with a name.
+    spaces: HashMap<String, u32>,
+    /// Package of the class, and its package and name together.
+    owner: Option<(String, String)>,
     /// Constants of the class, which only its constructors can set.
     constants: HashSet<String>,
 }
 
 pub fn program(files: &[(&str, &str, &File)]) -> Result<Vec<u8>, Vec<(usize, Fault)>> {
-    let mut program = Program { abc: Abc::default(), classes: HashMap::new(), faults: Vec::new() };
+    let mut program = Program { abc: Abc::default(), classes: HashMap::new(), spaces: HashMap::new(), faults: Vec::new() };
     for (index, (_, _, file)) in files.iter().enumerate() {
         for class in &file.classes {
             let (kind, package) = home(file, class, index);
@@ -94,6 +108,9 @@ pub fn program(files: &[(&str, &str, &File)]) -> Result<Vec<u8>, Vec<(usize, Fau
                 program.faults.push((index, Fault { at: class.at, message }));
             }
         }
+    }
+    for (index, (_, _, file)) in files.iter().enumerate() {
+        program.declare_spaces(index, file);
     }
     let scopes: Vec<Scope> =
         files.iter().enumerate().map(|(index, (name, text, file))| program.scope(index, name, text, file)).collect();
@@ -126,6 +143,57 @@ fn own_name(file: &File, class: &Class, index: usize) -> Name {
 }
 
 impl Program {
+    fn declare_spaces(&mut self, index: usize, file: &File) {
+        for space in &file.spaces {
+            let home = if space.in_package { file.package.clone() } else { format!("file {index}") };
+            let namespace = match &space.item.address {
+                Address::Own => self.abc.namespace(abc::NAMESPACE, &format!("{home}:{}", space.item.name)),
+                Address::Text(address) => self.abc.namespace(abc::NAMESPACE, address),
+                Address::Like(path) => {
+                    let (package, name) = split(path);
+                    let homes = [package, home.clone(), file.package.clone()];
+                    match homes.into_iter().find_map(|h| self.spaces.get(&(h, name.clone()))) {
+                        Some(known) => *known,
+                        None => {
+                            let message = format!("there is no namespace called {path}");
+                            self.faults.push((index, Fault { at: space.item.at, message }));
+                            continue;
+                        }
+                    }
+                }
+            };
+            self.spaces.insert((home, space.item.name.clone()), namespace);
+        }
+    }
+
+    /// The namespaces that a file can use by a short name.
+    fn named_spaces(&mut self, index: usize, file: &File) -> HashMap<String, u32> {
+        let abc = &mut self.abc;
+        let mut out = HashMap::from([
+            ("AS3".to_string(), abc.namespace(abc::NAMESPACE, AS3)),
+            ("public".to_string(), abc.namespace(abc::PUBLIC, "")),
+        ]);
+        for path in &file.imports {
+            let (package, name) = split(path);
+            for (home, space, address) in BUILT_IN_SPACES {
+                if home == package && (name == "*" || name == space) {
+                    out.insert(space.into(), abc.namespace(abc::NAMESPACE, address));
+                }
+            }
+            for (known, namespace) in &self.spaces {
+                if known.0 == package && (name == "*" || name == known.1) {
+                    out.insert(known.1.clone(), *namespace);
+                }
+            }
+        }
+        for home in [String::new(), file.package.clone(), format!("file {index}")] {
+            for (known, namespace) in self.spaces.iter().filter(|(known, _)| known.0 == home) {
+                out.insert(known.1.clone(), *namespace);
+            }
+        }
+        out
+    }
+
     fn scope(&mut self, index: usize, name: &str, text: &str, file: &File) -> Scope {
         let mut short = HashMap::new();
         let mut packages = HashSet::from([file.package.clone()]);
@@ -145,6 +213,13 @@ impl Program {
                 short.entry(known.1.clone()).or_insert_with(|| known.clone());
             }
         }
+        for (class, base) in BUILT_IN_BASES {
+            for known in [split(class), split(base)] {
+                if wildcards.contains(&known.0) {
+                    short.entry(known.1.clone()).or_insert(known);
+                }
+            }
+        }
         // Classes nearby win from imported ones.
         for home in [String::new(), file.package.clone(), format!("file {index}")] {
             for known in self.classes.keys().filter(|k| k.0 == home) {
@@ -152,6 +227,19 @@ impl Program {
             }
         }
         packages.remove("");
+        let spaces = self.named_spaces(index, file);
+        let mut opened = Vec::new();
+        for (at, path) in &file.opened {
+            let (package, name) = split(path);
+            let known = if package.is_empty() { spaces.get(&name) } else { self.spaces.get(&(package, name)) };
+            match known {
+                Some(namespace) => opened.push(*namespace),
+                None => {
+                    let message = format!("there is no namespace called {path}");
+                    self.faults.push((index, Fault { at: *at, message }));
+                }
+            }
+        }
         let abc = &mut self.abc;
         let mut namespaces = vec![
             abc.namespace(abc::PRIVATE, &format!("file {index}")),
@@ -163,6 +251,7 @@ impl Program {
         ];
         let imported: Vec<String> = file.imports.iter().map(|i| split(i).0).collect();
         namespaces.extend(imported.iter().map(|p| abc.namespace(abc::PUBLIC, p)));
+        namespaces.extend(opened);
         let mut seen = HashSet::new();
         namespaces.retain(|n| seen.insert(*n));
         let set = abc.set(&namespaces);
@@ -176,6 +265,9 @@ impl Program {
             has_wildcards: !wildcards.is_empty(),
             namespaces,
             set,
+            super_set: set,
+            spaces,
+            owner: None,
             constants: HashSet::new(),
         }
     }
@@ -220,14 +312,24 @@ impl Program {
         self.faults.push((scope.file, Fault { at, message: message.into() }));
     }
 
-    fn access(&mut self, scope: &Scope, access: Access, package: &str, owner: Option<(&str, bool)>) -> u32 {
-        match (access, owner) {
+    /// The namespace of something declared in a file or, if `scope` has one, a class.
+    fn access(&mut self, scope: &Scope, at: usize, attributes: &Attributes, package: &str) -> u32 {
+        if let Some(space) = &attributes.space {
+            if let Some(namespace) = scope.spaces.get(space) {
+                return *namespace;
+            }
+            self.fault(scope, at, format!("there is no namespace called {space}"));
+        }
+        match (attributes.access, &scope.owner) {
             (Access::Public, None) => self.abc.namespace(abc::PUBLIC, package),
             (Access::Public, _) => self.abc.namespace(abc::PUBLIC, ""),
-            (Access::Internal, _) => self.abc.namespace(abc::INTERNAL, package),
-            (Access::Private, Some((class, _))) => self.abc.namespace(abc::PRIVATE, class),
-            (Access::Protected, Some((class, false))) => self.abc.namespace(abc::PROTECTED, class),
-            (Access::Protected, Some((class, true))) => self.abc.namespace(abc::STATIC_PROTECTED, class),
+            (Access::Internal, None) => self.abc.namespace(abc::INTERNAL, package),
+            (Access::Internal, Some((package, _))) => self.abc.namespace(abc::INTERNAL, package),
+            (Access::Private, Some((_, class))) => self.abc.namespace(abc::PRIVATE, class),
+            (Access::Protected, Some((_, class))) => {
+                let kind = if attributes.is_static { abc::STATIC_PROTECTED } else { abc::PROTECTED };
+                self.abc.namespace(kind, class)
+            }
             (Access::Private | Access::Protected, None) => scope.namespaces[0],
         }
     }
@@ -237,19 +339,42 @@ impl Program {
     fn script(&mut self, scope: &Scope, file: &File) {
         let mut traits = Vec::new();
         let package = |in_package: bool| if in_package { file.package.as_str() } else { "" };
+        for space in &file.spaces {
+            let Some(namespace) = scope.spaces.get(&space.item.name) else { continue };
+            let access = self.access(scope, space.item.at, &space.attributes, package(space.in_package));
+            let type_name = self.class_name(scope, "Namespace");
+            let value = (abc::NAMESPACE, *namespace);
+            let kind = TraitKind::Slot { id: 0, type_name, constant: true, value };
+            let name = self.abc.name(access, &space.item.name);
+            traits.retain(|t: &Trait| t.name != name);
+            traits.push(Trait { name, is_final: false, is_override: false, kind });
+        }
         for variable in &file.variables {
             let (name, kind, constant) = &variable.item;
-            let access = self.access(scope, variable.attributes.access, package(variable.in_package), None);
-            let kind = TraitKind::Slot { id: 0, type_name: self.type_name(scope, kind), constant: *constant };
+            let access = self.access(scope, 0, &variable.attributes, package(variable.in_package));
+            let type_name = self.type_name(scope, kind);
+            let kind = TraitKind::Slot { id: 0, type_name, constant: *constant, value: (0, 0) };
             traits.push(Trait { name: self.abc.name(access, name), is_final: false, is_override: false, kind });
         }
+        // Functions outside of packages are values, so `new` works on them.
+        let mut values: Vec<(u32, &Function)> = Vec::new();
         for function in &file.functions {
-            let access = self.access(scope, function.attributes.access, package(function.in_package), None);
+            let at = function.item.at;
+            let access = self.access(scope, at, &function.attributes, package(function.in_package));
             let name = self.abc.name(access, &function.item.name);
-            let method = self.function(scope, &function.item, Role::Method);
             // A later function replaces an earlier one with the same name.
-            traits.retain(|t: &Trait| t.name != name);
-            traits.push(Trait { name, is_final: false, is_override: false, kind: TraitKind::Method(method) });
+            values.retain(|v| v.0 != name);
+            let kind = if function.in_package {
+                traits.retain(|t: &Trait| t.name != name);
+                TraitKind::Method(self.function(scope, &function.item, Role::Method))
+            } else {
+                values.push((name, function.item.as_ref()));
+                if traits.iter().any(|t| t.name == name) {
+                    continue;
+                }
+                TraitKind::Slot { id: 0, type_name: 0, constant: false, value: (0, 0) }
+            };
+            traits.push(Trait { name, is_final: false, is_override: false, kind });
         }
         // Base classes in the same file go first.
         let mut waiting: Vec<&Class> = file.classes.iter().collect();
@@ -278,6 +403,11 @@ impl Program {
         let facts = Facts::default();
         let mut body = Body::new(self, scope, 1, &Type::Any, &facts);
         body.start(true, &[], None);
+        for (name, function) in values {
+            body.code.load(0);
+            body.new_function(function);
+            body.code.op_with(0x61, &[name], -2);
+        }
         for (index, class) in made {
             body.make_class(index, own_name(file, class, scope.file), class.is_interface);
         }
@@ -324,7 +454,12 @@ impl Program {
         }
     }
 
-    fn exact_name(&mut self, name: &Name) -> u32 {
+    fn exact_name(&mut self, scope: &Scope, name: &Name) -> u32 {
+        let is_known = self.classes.contains_key(name) || TOP_CLASSES.contains(&name.1.as_str());
+        if name.0.is_empty() && scope.has_wildcards && !is_known {
+            // It is in one of the imported packages, but only the player knows which.
+            return self.abc.name_in(scope.set, &name.1);
+        }
         let namespace = match self.classes.get(name) {
             Some(known) => known.namespace,
             None => self.abc.namespace(abc::PUBLIC, &name.0),
@@ -353,6 +488,10 @@ impl Program {
             }
         }
         namespaces.extend(&outer.namespaces);
+        let mut with_bases = namespaces.clone();
+        for base in &bases {
+            with_bases.push(self.abc.namespace(abc::PROTECTED, &format!("{}:{}", base.0, base.1)));
+        }
         let scope = Scope {
             file: outer.file,
             file_name: outer.file_name,
@@ -361,6 +500,9 @@ impl Program {
             packages: outer.packages.clone(),
             has_wildcards: outer.has_wildcards,
             set: self.abc.set(&namespaces),
+            super_set: self.abc.set(&with_bases),
+            spaces: outer.spaces.clone(),
+            owner: Some((package.into(), full.clone())),
             namespaces,
             constants,
         };
@@ -373,7 +515,7 @@ impl Program {
             let (attributes, name, at, kind) = match member {
                 Member::Variable { attributes, constant, variable } => {
                     let type_name = self.type_name(scope, &variable.kind);
-                    let kind = TraitKind::Slot { id: 0, type_name, constant: *constant };
+                    let kind = TraitKind::Slot { id: 0, type_name, constant: *constant, value: (0, 0) };
                     (attributes, &variable.name, variable.at, kind)
                 }
                 Member::Function { attributes, accessor, function } => {
@@ -391,7 +533,7 @@ impl Program {
                 }
                 Member::Statement(_) => continue,
             };
-            let access = self.access(scope, attributes.access, package, Some((&full, attributes.is_static)));
+            let access = self.access(scope, at, attributes, package);
             let id = self.abc.name(access, name);
             let list = &mut traits[attributes.is_static as usize];
             let group = |kind: &TraitKind| match kind {
@@ -425,9 +567,13 @@ impl Program {
         let mut body = Body::new(self, scope, 1, &Type::Any, &class.facts);
         body.start(true, &[], None);
         body.in_constructor = true;
+        // Its name leads nowhere until this code is done.
+        body.locals.insert(0, (class.name.clone(), Spot::Register(0), Type::Any));
         for member in &class.members {
             match member {
-                Member::Variable { attributes, variable, .. } if attributes.is_static => body.set_member(variable),
+                Member::Variable { attributes, variable, .. } if attributes.is_static => {
+                    body.set_member(attributes, variable);
+                }
                 Member::Statement(statement) => body.statement(statement),
                 _ => {}
             }
@@ -435,16 +581,16 @@ impl Program {
         let body = body.finish();
         let class_constructor = self.add_method(0, Vec::new(), 0, Vec::new(), 0, Some(body));
 
-        let base = if class.is_interface { 0 } else { bases.first().map_or(0, |b| self.exact_name(b)) };
+        let base = if class.is_interface { 0 } else { bases.first().map_or(0, |b| self.exact_name(scope, b)) };
         let interfaces = class.interfaces.iter().map(|i| self.class_name(scope, i)).collect();
-        let attributes = class.attributes;
+        let attributes = &class.attributes;
         let flags = !attributes.is_dynamic as u8
             | (attributes.is_final as u8) << 1
             | (class.is_interface as u8) << 2
             | (!class.is_interface as u8) << 3;
         let [traits, class_traits] = traits;
         let made = abc::Class {
-            name: self.exact_name(&name),
+            name: self.exact_name(scope, &name),
             base,
             flags,
             protected: self.abc.namespace(abc::PROTECTED, &full),
@@ -485,7 +631,7 @@ impl Program {
         } else {
             0
         };
-        let flags = extra | if facts.has_functions { 2 } else { 0 };
+        let flags = extra | if facts.shares_variables { 2 } else { 0 };
         let body = function.body.as_ref().map(|statements| {
             let registers = 1 + function.parameters.len() as u32 + (extra != 0) as u32;
             let mut body = Body::new(self, scope, registers, &function.result, facts);
@@ -497,7 +643,7 @@ impl Program {
                     if let Member::Variable { attributes, variable, .. } = member
                         && !attributes.is_static
                     {
-                        body.set_member(variable);
+                        body.set_member(attributes, variable);
                     }
                 }
                 if !facts.calls_super {
@@ -605,6 +751,10 @@ struct Body<'a> {
     scopes: Vec<u32>,
     /// Names given to the next loop.
     names: Vec<String>,
+    /// Registers with the objects of `with` statements.
+    withs: Vec<u32>,
+    /// How many of those we are in. Any name can mean something else there.
+    within: usize,
     in_constructor: bool,
     line: usize,
 }
@@ -622,6 +772,8 @@ impl<'a> Body<'a> {
             around: Vec::new(),
             scopes: Vec::new(),
             names: Vec::new(),
+            withs: Vec::new(),
+            within: 0,
             in_constructor: false,
             line: 0,
         }
@@ -639,7 +791,7 @@ impl<'a> Body<'a> {
             parameters.iter().map(|p| (p.name.clone(), p.kind.clone())).collect();
         given.extend(last.map(|name| (name.to_string(), Type::Name("Array".into()))));
         let facts = self.facts;
-        if !facts.has_functions {
+        if !facts.shares_variables {
             for (index, (name, kind)) in given.into_iter().enumerate() {
                 self.locals.push((name, Spot::Register(index as u32 + 1), kind));
             }
@@ -670,7 +822,7 @@ impl<'a> Body<'a> {
             let slot = self.traits.len() as u32 + 1;
             let type_name = self.program.type_name(self.scope, &kind);
             let trait_name = self.program.abc.name(public, &name);
-            let slot_kind = TraitKind::Slot { id: slot, type_name, constant: false };
+            let slot_kind = TraitKind::Slot { id: slot, type_name, constant: false, value: (0, 0) };
             self.traits.push(Trait { name: trait_name, is_final: false, is_override: false, kind: slot_kind });
             self.locals.push((name, Spot::Slot(object, slot), kind));
             if index < count {
@@ -705,6 +857,9 @@ impl<'a> Body<'a> {
     // ----- Small helpers -----
 
     fn local(&self, name: &str) -> Option<(Spot, Type)> {
+        if self.within > 0 {
+            return None;
+        }
         self.locals.iter().rev().find(|l| l.0 == name).map(|l| (l.1.clone(), l.2.clone()))
     }
 
@@ -726,6 +881,11 @@ impl<'a> Body<'a> {
 
     fn late_name(&mut self) -> u32 {
         self.program.abc.late_name(self.scope.set)
+    }
+
+    /// A name for use after `super.`.
+    fn super_name(&mut self, name: &str) -> u32 {
+        self.program.abc.name_in(self.scope.super_set, name)
     }
 
     fn text(&mut self, text: &str) {
@@ -821,12 +981,13 @@ impl<'a> Body<'a> {
     }
 
     /// Sets a class member to the value it was declared with.
-    fn set_member(&mut self, variable: &'a Variable) {
+    fn set_member(&mut self, attributes: &Attributes, variable: &'a Variable) {
         if let Some(value) = &variable.value {
             self.mark_line(variable.at);
             self.code.load(0);
             self.value(value);
-            let name = self.name(&variable.name);
+            let access = self.program.access(self.scope, variable.at, attributes, "");
+            let name = self.program.abc.name(access, &variable.name);
             self.code.op_with(0x68, &[name], -2);
         }
     }
@@ -835,13 +996,13 @@ impl<'a> Body<'a> {
         let bases = if is_interface { Vec::new() } else { self.program.bases(&name) };
         self.code.op_with(0x65, &[0], 1);
         for base in bases.iter().rev() {
-            let base = self.program.exact_name(base);
+            let base = self.program.exact_name(self.scope, base);
             self.code.op_with(0x60, &[base], 1);
             self.code.push_scope();
         }
         match bases.first() {
             Some(base) => {
-                let base = self.program.exact_name(base);
+                let base = self.program.exact_name(self.scope, base);
                 self.code.op_with(0x60, &[base], 1);
             }
             None => self.code.op(0x20, 1),
@@ -850,7 +1011,7 @@ impl<'a> Body<'a> {
         for _ in &bases {
             self.code.pop_scope();
         }
-        let name = self.program.exact_name(&name);
+        let name = self.program.exact_name(self.scope, &name);
         self.code.op_with(0x68, &[name], -2);
     }
 
@@ -923,6 +1084,20 @@ impl<'a> Body<'a> {
                     self.code.place(end);
                 }
                 self.names.clear();
+            }
+            Action::With(object, body) => {
+                let register = self.code.local();
+                self.value(object);
+                self.code.op(0x2A, 1);
+                self.code.store(register);
+                self.code.push_with();
+                self.scopes.push(register);
+                self.withs.push(register);
+                self.within += 1;
+                self.statement(body);
+                self.within -= 1;
+                self.code.pop_scope();
+                self.scopes.pop();
             }
         }
     }
@@ -1006,14 +1181,67 @@ impl<'a> Body<'a> {
                 let name = self.name(name);
                 self.code.op_with(0x61, &[name], -2);
             }
+            Expr::Index(..) | Expr::Qualified(..) => {
+                let (name, extra) = self.place(target);
+                self.code.load(value);
+                self.code.op_with(0x61, &[name], -2 - extra);
+            }
+            _ => self.fault(target.at, "this cannot be given a value"),
+        }
+    }
+
+    /// Puts the object of `object[index]` or `space::name` on the stack, and
+    /// what its name still needs. Returns the name and how many values that is.
+    fn place(&mut self, node: &'a Node) -> (u32, i32) {
+        match &node.kind {
             Expr::Index(object, index) => {
                 self.value(object);
                 self.value(index);
-                self.code.load(value);
-                let name = self.late_name();
-                self.code.op_with(0x61, &[name], -3);
+                (self.late_name(), 1)
             }
-            _ => self.fault(target.at, "this cannot be given a value"),
+            Expr::Qualified(object, space, key) => {
+                let known = if self.local(space).is_some() { None } else { self.scope.spaces.get(space).copied() };
+                let abc = &mut self.program.abc;
+                let (name, extra) = match (known, key) {
+                    (Some(namespace), Key::Word(word)) => (abc.name(namespace, word), 0),
+                    (Some(namespace), Key::Value(_)) => {
+                        let set = abc.set(&[namespace]);
+                        (abc.late_name(set), 1)
+                    }
+                    (None, Key::Word(word)) => (abc.open_name(word), 1),
+                    (None, Key::Value(_)) => (abc.late_open_name(), 2),
+                };
+                match object {
+                    Some(object) if matches!(object.kind, Expr::Super) => self.code.load(0),
+                    Some(object) => self.value(object),
+                    None => {}
+                }
+                if known.is_none() {
+                    match self.local(space) {
+                        Some((spot, _)) => self.load_local(&spot),
+                        None => {
+                            let space = self.name(space);
+                            self.code.op_with(0x60, &[space], 1);
+                        }
+                    }
+                }
+                if let Key::Value(value) = key {
+                    self.value(value);
+                }
+                if object.is_none() {
+                    // These are needed twice: to find the object and to use it.
+                    let registers: Vec<u32> = (0..extra).map(|_| self.code.local()).collect();
+                    registers.iter().rev().for_each(|r| self.code.store(*r));
+                    registers.iter().for_each(|r| self.code.load(*r));
+                    self.code.op_with(0x5D, &[name], 1 - extra);
+                    registers.iter().for_each(|r| self.code.load(*r));
+                }
+                (name, extra)
+            }
+            _ => {
+                self.value(node);
+                (0, 0)
+            }
         }
     }
 
@@ -1140,7 +1368,11 @@ impl<'a> Body<'a> {
     fn restore_scopes(&mut self) {
         for register in self.scopes.clone() {
             self.code.load(register);
-            self.code.push_scope();
+            if self.withs.contains(&register) {
+                self.code.push_with();
+            } else {
+                self.code.push_scope();
+            }
         }
     }
 
@@ -1320,7 +1552,7 @@ impl<'a> Body<'a> {
         }
         let name = parts.pop()?;
         let package = parts.join(".");
-        self.scope.packages.contains(&package).then(|| self.program.exact_name(&(package, name)))
+        self.scope.packages.contains(&package).then(|| self.program.exact_name(self.scope, &(package, name)))
     }
 
     fn load_local(&mut self, spot: &Spot) {
@@ -1388,7 +1620,7 @@ impl<'a> Body<'a> {
                     self.code.op_with(0x60, &[name], 1);
                 } else if matches!(object.kind, Expr::Super) {
                     self.code.load(0);
-                    let name = self.name(name);
+                    let name = self.super_name(name);
                     self.code.op_with(0x04, &[name], 0);
                 } else {
                     self.value(object);
@@ -1396,11 +1628,9 @@ impl<'a> Body<'a> {
                     self.code.op_with(0x66, &[name], 0);
                 }
             }
-            Expr::Index(object, index) => {
-                self.value(object);
-                self.value(index);
-                let name = self.late_name();
-                self.code.op_with(0x66, &[name], -1);
+            Expr::Index(..) | Expr::Qualified(..) => {
+                let (name, extra) = self.place(node);
+                self.code.op_with(if is_super(node) { 0x04 } else { 0x66 }, &[name], -extra);
             }
             Expr::Call(target, arguments) => self.call(target, arguments, keep),
             Expr::New(class, arguments) => self.construct(class, arguments),
@@ -1451,11 +1681,9 @@ impl<'a> Body<'a> {
                 let name = self.name(name);
                 self.code.op_with(0x6A, &[name], 0);
             }
-            ("delete", Expr::Index(object, index)) => {
-                self.value(object);
-                self.value(index);
-                let name = self.late_name();
-                self.code.op_with(0x6A, &[name], -1);
+            ("delete", Expr::Index(..) | Expr::Qualified(..)) => {
+                let (name, extra) = self.place(value);
+                self.code.op_with(0x6A, &[name], -extra);
             }
             ("delete", _) => {
                 self.effect(value);
@@ -1565,7 +1793,7 @@ impl<'a> Body<'a> {
             Expr::Member(object, name) if matches!(object.kind, Expr::Super) => {
                 self.code.load(0);
                 self.values(arguments);
-                let name = self.name(name);
+                let name = self.super_name(name);
                 let code = if keep { 0x45 } else { 0x4E };
                 self.code.op_with(code, &[name, count as u32], keep as i32 - 1 - count);
                 return;
@@ -1575,6 +1803,18 @@ impl<'a> Body<'a> {
                 self.values(arguments);
                 let name = self.name(name);
                 return end(self, name);
+            }
+            Expr::Qualified(..) => {
+                let (name, extra) = self.place(target);
+                self.values(arguments);
+                let code = match (is_super(target), keep) {
+                    (true, true) => 0x45,
+                    (true, false) => 0x4E,
+                    (false, true) => 0x46,
+                    (false, false) => 0x4F,
+                };
+                self.code.op_with(code, &[name, count as u32], keep as i32 - 1 - count - extra);
+                return;
             }
             Expr::Index(object, index) => {
                 let register = self.code.local();
@@ -1697,7 +1937,7 @@ impl<'a> Body<'a> {
                 } else {
                     self.value(object);
                 }
-                let id = self.name(name);
+                let id = if is_super { self.super_name(name) } else { self.name(name) };
                 if needs_old {
                     self.code.op(0x2A, 1);
                     self.code.op_with(if is_super { 0x04 } else { 0x66 }, &[id], 0);
@@ -1714,22 +1954,18 @@ impl<'a> Body<'a> {
                 self.code.op_with(code, &[id], -2);
                 kept.into_iter().for_each(|register| self.code.load(register));
             }
-            Expr::Index(object, index) => {
-                let name = self.late_name();
-                self.value(object);
-                self.value(index);
+            Expr::Index(..) | Expr::Qualified(..) => {
+                let (get, set) = if is_super(target) { (0x04, 0x05) } else { (0x66, 0x61) };
+                let (name, extra) = self.place(target);
                 if needs_old {
-                    let (first, second) = (self.code.local(), self.code.local());
-                    self.code.store(second);
-                    self.code.store(first);
-                    for register in [first, second, first, second] {
-                        self.code.load(register);
-                    }
-                    self.code.op_with(0x66, &[name], -1);
+                    let registers: Vec<u32> = (0..=extra).map(|_| self.code.local()).collect();
+                    registers.iter().rev().for_each(|r| self.code.store(*r));
+                    registers.iter().chain(&registers).for_each(|r| self.code.load(*r));
+                    self.code.op_with(get, &[name], -extra);
                 }
                 let old = self.new_value(change, keep);
                 let kept = self.remember(old, keep);
-                self.code.op_with(0x61, &[name], -3);
+                self.code.op_with(set, &[name], -2 - extra);
                 kept.into_iter().for_each(|register| self.code.load(register));
             }
             _ => self.fault(target.at, "this cannot be given a value"),
@@ -1784,4 +2020,9 @@ impl<'a> Body<'a> {
             }
         }
     }
+}
+
+/// True for `super.space::name`.
+fn is_super(node: &Node) -> bool {
+    matches!(&node.kind, Expr::Qualified(Some(object), ..) if matches!(object.kind, Expr::Super))
 }

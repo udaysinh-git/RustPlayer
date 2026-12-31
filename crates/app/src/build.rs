@@ -15,6 +15,9 @@ pub fn build(main: &str) -> Result<Vec<u8>> {
     let first = read(main, None)?;
     let outline = rp_as3::outline(&first).map_err(|p| p.to_string())?;
     let class = outline.class.clone().ok_or("the first file needs a class to start with")?;
+    if !outline.has_base {
+        return Err(format!("{class} is where the game starts, so it has to extend Sprite or MovieClip").into());
+    }
 
     // Folders follow packages, so the top is as many folders up as there are.
     let mut root = main.parent().unwrap_or(Path::new("")).to_path_buf();

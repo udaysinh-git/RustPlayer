@@ -50,7 +50,7 @@ A studio for making Flash games is planned: draw, animate on a timeline, write c
 - [ ] Timeline, symbols and tweens
 - [ ] Export as a program that runs without RustPlayer
 
-The compiler covers classes, interfaces, closures, packages, exceptions and vectors. It does not support XML literals, `with`, `[Embed]` or custom namespaces yet, and it does not check types. There is a small example game in [examples/dodge](examples/dodge/Dodge.as).
+The compiler covers classes, interfaces, closures, packages, exceptions, vectors and namespaces. It does not support XML literals or `[Embed]` yet, and it does not check types. There is a small example game in [examples/dodge](examples/dodge/Dodge.as).
 
 ### Other systems
 

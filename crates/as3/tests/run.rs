@@ -138,6 +138,49 @@ fn several_files() {
 }
 
 #[test]
+fn namespaces() {
+    let text = "package { public class Test {} }
+        namespace good = 'http://example.com/good';
+        namespace bad;
+        class Pair {
+            good var x = 1; bad var x = 2;
+            good function name() { return 'good' + good::x }
+            bad function name() { return 'bad' + this.bad::x }
+        }
+        var p = new Pair(); var space = bad;
+        trace(p.good::name(), p.bad::name(), p.space::name(), p.good::['x'], p.space::['x']);
+        p.good::x += 5; p.space::x++; p.space::['x'] *= 2; trace(p.good::x, p.bad::x);
+        use namespace good;
+        trace(p.x, 'x'.AS3::charCodeAt(0), good)";
+    check(text, &["good1 bad2 bad2 1 2", "6 6", "6 120 http://example.com/good"]);
+    let proxy = "import flash.utils.*;
+        class Any extends Proxy { flash_proxy override function getProperty(name:*):* { return 'got ' + name } }
+        trace(new Any().thing)";
+    check(proxy, &["got thing"]);
+    let problems = compile(&[source("A.as", "class A { missing var x }")]).unwrap_err();
+    assert_eq!(problems[0].message, "there is no namespace called missing");
+}
+
+#[test]
+fn with_objects() {
+    check("var o = {a: 1}; var b = 2; with (o) { a = b + 1; b = 5 } trace(o.a, b)", &["3 5"]);
+    check("function f(a, c) { for each (var o in [{a: 5}, {}]) { with (o) { a++; if (c) continue; c = a } } return a + ' ' + o.a + ' ' + c } trace(f(1, 0))", &[
+        "2 undefined 6",
+    ]);
+    check("function f() { var n = 1; with ({m: 2}) { try { throw m } catch (e) { n += e } } return n } trace(f())", &["3"]);
+}
+
+#[test]
+fn inherited_members() {
+    let classes = "class A { protected function f() { return 'A' } public function a() { return f() } }
+        class B extends A { }
+        class C extends B { override protected function f() { return 'C' + super.f() } public static const ONE = new C(); }";
+    check(&format!("{classes} trace(new C().a(), C.ONE.a(), new B().a())"), &["CA CA A"]);
+    check("function Old() { this.n = 1 } Old.prototype.next = function() { return ++this.n }; trace(new Old().next())", &["2"]);
+    check("{ class Inside { public function toString() { return 'in' } } } interface I { { trace('no') } } trace(new Inside())", &["in"]);
+}
+
+#[test]
 fn mistakes_have_a_place() {
     let problems = compile(&[source("A.as", "var a = 1;\nbreak;\n"), source("B.as", "class B {\n  var x:int = ;\n}")]);
     let problems = problems.unwrap_err();

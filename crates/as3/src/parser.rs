@@ -227,8 +227,14 @@ impl Parser {
         if self.is_word("use") {
             return self.use_namespace();
         }
+        if self.is("{") {
+            return self.deeper(|p| p.group(in_package));
+        }
         let attributes = self.attributes()?;
         let at = self.at();
+        if self.is_word("namespace") && self.word_follows() {
+            return self.new_namespace(attributes, in_package);
+        }
         if self.is_word("class") || self.is_word("interface") {
             let class = self.class(attributes, in_package)?;
             self.file.classes.push(class);
@@ -247,11 +253,12 @@ impl Parser {
         let constant = matches!(&self.tokens_from(at).kind, Kind::Word(w) if w == "const");
         for (name, kind) in self.facts().variables.split_off(known) {
             if !self.file.variables.iter().any(|v| v.item.0 == name) {
-                self.file.variables.push(Global { attributes, in_package, item: (name, kind, constant) });
+                self.file.variables.push(Global { attributes: attributes.clone(), in_package, item: (name, kind, constant) });
             }
         }
         let functions = std::mem::take(&mut self.facts().functions);
-        self.file.functions.extend(functions.into_iter().map(|item| Global { attributes, in_package, item }));
+        let global = |item| Global { attributes: attributes.clone(), in_package, item };
+        self.file.functions.extend(functions.into_iter().map(global));
         self.file.statements.push(statement);
         Ok(())
     }
@@ -261,14 +268,48 @@ impl Parser {
         &self.tokens[index.min(self.tokens.len() - 1)]
     }
 
+    /// A block outside of classes. It can hold classes too.
+    fn group(&mut self, in_package: bool) -> Parsed<()> {
+        let start = self.at();
+        self.expect("{")?;
+        while !self.take("}") {
+            if self.token().kind == Kind::End {
+                return Err(Fault { at: start, message: "this '{' has no closing '}'".into() });
+            }
+            self.item(in_package)?;
+        }
+        Ok(())
+    }
+
     fn use_namespace(&mut self) -> Parsed<()> {
         self.advance();
         self.expect_word("namespace")?;
-        // This one is always open.
-        if !self.is_word("AS3") {
-            return self.fail("your own namespaces are not supported yet");
+        loop {
+            let at = self.at();
+            let path = self.path()?;
+            self.file.opened.push((at, path));
+            if !self.take(",") {
+                return self.end_statement();
+            }
         }
+    }
+
+    fn new_namespace(&mut self, attributes: Attributes, in_package: bool) -> Parsed<()> {
         self.advance();
+        let at = self.at();
+        let name = self.name()?;
+        let address = if self.take("=") {
+            match self.token().kind.clone() {
+                Kind::Text(text) => {
+                    self.advance();
+                    Address::Text(text)
+                }
+                _ => Address::Like(self.path()?),
+            }
+        } else {
+            Address::Own
+        };
+        self.file.spaces.push(Global { attributes, in_package, item: Space { at, name, address } });
         self.end_statement()
     }
 
@@ -332,8 +373,21 @@ impl Parser {
                 "override" => out.is_override = true,
                 "dynamic" => out.is_dynamic = true,
                 "native" => return self.fail("native functions need code inside the player"),
-                "namespace" => return self.fail("your own namespaces are not supported yet"),
-                _ => return Ok(out),
+                "namespace" => return Ok(out),
+                _ => {
+                    let declares = matches!(
+                        &self.tokens[self.next + 1].kind,
+                        Kind::Word(w) if matches!(
+                            w.as_str(),
+                            "function" | "var" | "const" | "class" | "interface" | "static" | "final" | "override"
+                                | "dynamic" | "native" | "namespace"
+                        )
+                    );
+                    if is_reserved(word) || !declares {
+                        return Ok(out);
+                    }
+                    out.space = Some(word.clone());
+                }
             }
             self.advance();
         }
@@ -392,13 +446,21 @@ impl Parser {
         let at = self.at();
         if in_interface {
             attributes.access = Access::Public;
+            if self.is("{") {
+                // Never runs.
+                self.block()?;
+                return Ok(());
+            }
+        }
+        if self.is_word("namespace") && self.word_follows() {
+            return self.new_namespace(attributes, false);
         }
         if (self.is_word("var") || self.is_word("const")) && !in_interface {
             let constant = self.is_word("const");
             self.advance();
             loop {
                 let variable = self.variable()?;
-                members.push(Member::Variable { attributes, constant, variable });
+                members.push(Member::Variable { attributes: attributes.clone(), constant, variable });
                 if !self.take(",") {
                     return self.end_statement();
                 }
@@ -598,7 +660,7 @@ impl Parser {
                 let name = self.name()?;
                 let function = Rc::new(self.function(at, name)?);
                 let facts = self.facts();
-                facts.has_functions = true;
+                facts.shares_variables = true;
                 facts.functions.push(function);
                 Ok(Action::Nothing)
             }
@@ -654,7 +716,16 @@ impl Parser {
                 self.advance();
                 self.switch()
             }
-            "with" => self.fail("'with' is not supported yet"),
+            "with" => {
+                self.advance();
+                let object = self.condition()?;
+                self.facts().shares_variables = true;
+                Ok(Action::With(object, self.statement()?.into()))
+            }
+            "namespace" if self.word_follows() => {
+                self.new_namespace(Attributes::default(), false)?;
+                Ok(Action::Nothing)
+            }
             "import" => {
                 self.advance();
                 let path = self.path()?;
@@ -886,13 +957,6 @@ impl Parser {
         match self.token().kind.clone() {
             Kind::Word(word) => {
                 self.advance();
-                if self.is("::") {
-                    if word != "AS3" {
-                        return self.fail("your own namespaces are not supported yet");
-                    }
-                    self.advance();
-                    return self.member_name();
-                }
                 Ok(word)
             }
             Kind::Sign("@" | "(" | "*") => self.fail("this XML syntax is not supported yet"),
@@ -900,13 +964,36 @@ impl Parser {
         }
     }
 
+    /// What comes after a dot: a name, with a namespace in front of it or not.
+    fn property(&mut self, at: usize, object: Node) -> Parsed<Node> {
+        let name = self.member_name()?;
+        if self.is("::") {
+            return self.qualified(at, Some(object.into()), name);
+        }
+        Ok(node(at, Expr::Member(object.into(), name)))
+    }
+
+    /// What comes after the namespace of a name.
+    fn qualified(&mut self, at: usize, object: Option<Box<Node>>, space: String) -> Parsed<Node> {
+        self.expect("::")?;
+        let key = if self.take("[") {
+            let no_in = std::mem::take(&mut self.no_in);
+            let value = self.expression()?;
+            self.no_in = no_in;
+            self.expect("]")?;
+            Key::Value(value.into())
+        } else {
+            Key::Word(self.member_name()?)
+        };
+        Ok(node(at, Expr::Qualified(object, space, key)))
+    }
+
     fn member_access(&mut self) -> Parsed<Node> {
         let mut value = if self.is_word("new") { self.new_object()? } else { self.primary()? };
         loop {
             let at = self.at();
             if self.take(".") {
-                let name = self.member_name()?;
-                value = node(at, Expr::Member(value.into(), name));
+                value = self.property(at, value)?;
             } else if self.take("[") {
                 let no_in = std::mem::take(&mut self.no_in);
                 let index = self.expression()?;
@@ -944,8 +1031,7 @@ impl Parser {
         loop {
             let at = self.at();
             if self.take(".") {
-                let name = self.member_name()?;
-                class = node(at, Expr::Member(class.into(), name));
+                class = self.property(at, class)?;
             } else if self.take("[") {
                 let index = self.expression()?;
                 self.expect("]")?;
@@ -991,25 +1077,22 @@ impl Parser {
                     self.advance();
                     let name = if self.is("(") { String::new() } else { self.name()? };
                     let function = self.function(at, name)?;
-                    self.facts().has_functions = true;
+                    self.facts().shares_variables = true;
                     return Ok(node(at, Expr::Function(function.into())));
                 }
                 "Vector" if self.tokens.get(self.next + 1).is_some_and(|t| t.kind == Kind::Sign(".<")) => {
                     let Type::Vector(inner) = self.kind()? else { return self.fail("expected a type") };
                     return Ok(node(at, Expr::Vector(*inner)));
                 }
-                "AS3" if self.tokens.get(self.next + 1).is_some_and(|t| t.kind == Kind::Sign("::")) => {
-                    return Ok(node(at, Expr::Name(self.member_name()?)));
+                _ if self.tokens.get(self.next + 1).is_some_and(|t| t.kind == Kind::Sign("::")) => {
+                    self.advance();
+                    return self.qualified(at, None, word);
                 }
                 _ => {
                     if word == "arguments" {
                         self.facts().uses_arguments = true;
                     }
-                    let name = self.name()?;
-                    if self.is("::") {
-                        return self.fail("your own namespaces are not supported yet");
-                    }
-                    return Ok(node(at, Expr::Name(name)));
+                    return Ok(node(at, Expr::Name(self.name()?)));
                 }
             },
             _ => return self.fail(format!("expected a value but found {}", self.found())),
@@ -1059,7 +1142,7 @@ impl Parser {
 
 /// True for what can be given a value.
 fn is_target(node: &Node) -> bool {
-    matches!(node.kind, Expr::Name(_) | Expr::Member(..) | Expr::Index(..))
+    matches!(node.kind, Expr::Name(_) | Expr::Member(..) | Expr::Index(..) | Expr::Qualified(..))
 }
 
 #[cfg(test)]
@@ -1097,7 +1180,7 @@ mod tests {
     #[test]
     fn broken_source_never_crashes() {
         let text = "package a { [SWF(width=\"9\")] public class B extends C { private var d:Vector.<int> = new <int>[1]; \
-            function get e():int { for each (var f in g) { switch (f) { case 1: break } } return a ? b : c / /d/g } } }";
+            function get e():int { for each (var f in g) { switch (f) { case 1: break } } with (h) { i::j = k.l::[m] } return a ? b : c / /d/g } n var o; } namespace n = 'p'; use namespace n; }";
         for end in 0..text.len() {
             let _ = parse(&text[..end]);
             let _ = parse(&format!("{}{}", &text[..end], &text[(end + 3).min(text.len())..]));
