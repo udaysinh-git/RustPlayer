@@ -115,7 +115,7 @@ impl Document {
         let font = TextStyle::Monospace.resolve(ui.style());
         let digits = self.text.lines().count().max(100).ilog10() as f32 + 1.0;
         let gutter = digits * font.size * 0.62 + 28.0;
-        let id = egui::Id::new(&self.path);
+        let id = egui::Id::unique(&self.path);
         let size = ui.available_size();
         egui::ScrollArea::both().id_salt(id).auto_shrink(false).show(ui, |ui| {
             self.show_text(ui, id, size, gutter, &font, marks);
