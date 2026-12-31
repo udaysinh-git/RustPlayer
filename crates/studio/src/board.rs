@@ -84,6 +84,8 @@ pub struct Board {
     has_line: bool,
     fill: Color32,
     line: Color32,
+    /// The line colour was picked, so the stage does not decide it.
+    has_own_color: bool,
     width: f32,
     /// The spot in the middle of the view, once it is known.
     middle: Option<Spot>,
@@ -91,6 +93,9 @@ pub struct Board {
     picture: Option<(TextureHandle, View)>,
     is_stale: bool,
 }
+
+const DARK_LINE: Color32 = Color32::from_rgb(0x10, 0x18, 0x2B);
+const LIGHT_LINE: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
 
 impl Default for Board {
     fn default() -> Self {
@@ -109,7 +114,8 @@ impl Default for Board {
             has_fill: true,
             has_line: true,
             fill: Color32::from_rgb(0x5C, 0xE1, 0xA5),
-            line: Color32::from_rgb(0x10, 0x18, 0x2B),
+            line: DARK_LINE,
+            has_own_color: false,
             width: 2.0,
             middle: None,
             zoom: 1.0,
@@ -265,6 +271,7 @@ impl Board {
         }
         if let Some((width, line)) = figure.line {
             (self.width, self.line) = (width, color(line));
+            self.has_own_color = true;
         }
     }
 
@@ -281,6 +288,11 @@ impl Board {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             self.bars(ui);
         });
+        if let Some(stage) = stage.filter(|_| !self.has_own_color) {
+            // A dark line would not show on a dark stage.
+            let brightness: u32 = stage.color.iter().map(|part| *part as u32).sum();
+            self.line = if brightness < 384 { LIGHT_LINE } else { DARK_LINE };
+        }
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let view = self.navigate(ui, &response, stage);
         self.keys(ui);
@@ -315,7 +327,10 @@ impl Board {
             changed |= ui.color_edit_button_srgba(&mut self.fill).changed();
             ui.add_space(8.0);
             changed |= ui.checkbox(&mut self.has_line, "Line").changed();
-            changed |= ui.color_edit_button_srgba(&mut self.line).changed();
+            if ui.color_edit_button_srgba(&mut self.line).changed() {
+                self.has_own_color = true;
+                changed = true;
+            }
             let width = DragValue::new(&mut self.width).range(0.0..=200.0).speed(0.1).suffix(" px");
             changed |= ui.add(width).on_hover_text("Width of the line").changed();
             if let Some(index) = self.selected.filter(|i| changed && *i < self.drawing.figures.len()) {

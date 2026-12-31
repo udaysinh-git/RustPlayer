@@ -372,7 +372,7 @@ impl Vm {
 
     fn same_tables(&self, scopes: &[Scope], tables: &[u32; MAX_LOCAL]) -> bool {
         scopes.iter().zip(tables).all(|(scope, table)| {
-            !scope.with && scope.value.object().is_some_and(|o| self.get(o).vt.id == *table)
+            !scope.with && scope.value.object().is_some_and(|o| self.get(o).kind() == *table)
         })
     }
 
@@ -382,7 +382,7 @@ impl Vm {
         let mut tables = [0; MAX_LOCAL];
         for (index, scope) in scopes.iter().enumerate() {
             let object = scope.value.object().filter(|_| !scope.with)?;
-            *tables.get_mut(index)? = self.get(object).vt.id;
+            *tables.get_mut(index)? = self.get(object).kind();
         }
         Some(tables)
     }
@@ -603,6 +603,13 @@ impl Vm {
                     f.set(to, value);
                 }
                 Op::Coerce { to, a, name } => {
+                    let known = f.unit.names.get(name as usize).and_then(|n| n.known_kind());
+                    if known.is_some_and(|kind| self.fits(f.at(a), kind)) {
+                        if to != a {
+                            f.set(to, f.at(a).clone());
+                        }
+                        continue;
+                    }
                     let value = self.coerce(f.at(a).clone(), f.unit, name)?;
                     f.set(to, value);
                 }
@@ -713,7 +720,10 @@ impl Vm {
                     let Some(target) = self.find_at(f, site)? else {
                         return Err(self.undefined(&site.name));
                     };
-                    let value = self.get_property(&target, &site.name)?;
+                    let value = match self.known_slot(&target, &site.name) {
+                        Some(value) => value.clone(),
+                        None => self.get_property(&target, &site.name)?,
+                    };
                     f.set(to, value);
                 }
                 Op::Find { to, site, strict } => {
@@ -1323,7 +1333,7 @@ impl Vm {
     /// Position after `index`, or 0 at the end. Array items come first.
     pub fn next_index(&mut self, target: &Value, index: usize) -> Res<usize> {
         let Value::Object(o) = target else { return Ok(0) };
-        if self.is_native(target, "Proxy") {
+        if self.is_proxy(target) {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextNameIndex")));
             let next = self.call_property(target, &name, &[Value::Int(index as i32)])?;
             return Ok(self.to_i32(&next)?.max(0) as usize);
@@ -1359,7 +1369,7 @@ impl Vm {
 
     pub fn name_at(&mut self, target: &Value, index: usize) -> Res<Value> {
         let Value::Object(o) = target else { return Ok(Value::Undefined) };
-        if self.is_native(target, "Proxy") {
+        if self.is_proxy(target) {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextName")));
             return self.call_property(target, &name, &[Value::Int(index as i32)]);
         }
@@ -1373,7 +1383,7 @@ impl Vm {
 
     pub fn value_at(&mut self, target: &Value, index: usize) -> Res<Value> {
         let Value::Object(o) = target else { return Ok(Value::Undefined) };
-        if self.is_native(target, "Proxy") {
+        if self.is_proxy(target) {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextValue")));
             return self.call_property(target, &name, &[Value::Int(index as i32)]);
         }
