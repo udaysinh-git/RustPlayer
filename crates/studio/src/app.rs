@@ -48,6 +48,8 @@ struct Start {
 pub struct Studio {
     project: Option<Project>,
     sources: Vec<PathBuf>,
+    /// Pictures, sounds and the like.
+    assets: Vec<PathBuf>,
     documents: Vec<Document>,
     current: usize,
     /// The folder that names in messages from the player start at.
@@ -82,6 +84,7 @@ impl Studio {
         let mut studio = Self {
             project: None,
             sources: Vec::new(),
+            assets: Vec::new(),
             documents: Vec::new(),
             current: 0,
             root: PathBuf::new(),
@@ -114,6 +117,7 @@ impl Studio {
             Ok(project) => {
                 recent::add(&std::path::absolute(path).unwrap_or_else(|_| path.into()));
                 self.sources = project.sources();
+                self.assets = project.assets();
                 let main = project.main.clone();
                 self.project = Some(project);
                 self.show_file(&main, None);
@@ -133,6 +137,7 @@ impl Studio {
         self.project = None;
         self.documents.clear();
         self.sources.clear();
+        self.assets.clear();
         self.problems.clear();
         self.output.clear();
         self.obstacle = None;
@@ -171,6 +176,35 @@ impl Studio {
             }
         }
         !self.documents.iter().any(Document::is_changed)
+    }
+
+    fn add_assets(&mut self, paths: &[PathBuf]) {
+        let Some(project) = &self.project else { return };
+        for path in paths {
+            if let Err(error) = project.add_asset(path) {
+                self.notice = Some(format!("Cannot add {}: {error}", path.display()));
+            }
+        }
+        if !paths.is_empty() {
+            self.assets = project.assets();
+        }
+    }
+
+    /// Gives the class in the open file a name for a picture or sound.
+    fn use_asset(&mut self, asset: &Path) {
+        let Some(document) = self.documents.get_mut(self.current) else {
+            self.notice = Some("Open the class that should use this file first.".into());
+            return;
+        };
+        match rp_project::use_asset(document.text(), &document.path, asset) {
+            Some((text, line)) => {
+                if text != document.text() {
+                    document.set_text(text);
+                }
+                document.go_to(line, usize::MAX);
+            }
+            None => self.notice = Some(format!("There is no class in {} to use this file in.", document.name())),
+        }
     }
 
     fn name_of(&self, path: &Path) -> String {
@@ -285,9 +319,16 @@ impl Studio {
             }
             if let Some(project) = &self.project {
                 self.sources = project.sources();
+                self.assets = project.assets();
+                // A picture may look different now.
+                self.is_outdated |= !self.assets.is_empty();
             }
         }
         self.had_focus = has_focus;
+        let dropped = context.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
+        if self.project.is_some() {
+            self.add_assets(&dropped);
+        }
         self.finish_build(context);
         if self.is_outdated && self.building.is_none() {
             self.build(false, context);
@@ -421,6 +462,7 @@ impl Studio {
 
     fn file_list(&mut self, ui: &mut Ui) {
         let mut chosen = None;
+        let mut asset = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
             ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
@@ -438,8 +480,25 @@ impl Studio {
                 }
                 ui.add_space(8.0);
                 self.class_adder(ui);
+                ui.add_space(16.0);
+                ui.label(RichText::new("Pictures and sounds").color(theme::QUIET));
+                for path in &self.assets {
+                    let row = ui.selectable_label(false, self.name_of(path));
+                    if row.on_hover_text("Click to use it in the open class").clicked() {
+                        asset = Some(path.clone());
+                    }
+                }
+                ui.add_space(8.0);
+                if ui.button("Add files").on_hover_text("You can also drop files on this window").clicked() {
+                    let dialog = rfd::FileDialog::new().set_title("Add pictures, sounds and other files");
+                    let paths = dialog.add_filter("Files a game can use", &rp_project::asset_endings()).pick_files();
+                    self.add_assets(&paths.unwrap_or_default());
+                }
             });
         });
+        if let Some(path) = asset {
+            self.use_asset(&path);
+        }
         if let Some(path) = chosen {
             self.show_file(&path, None);
         }

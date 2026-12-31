@@ -1,6 +1,10 @@
 //! Games in the making: their files, and turning them into a SWF.
 
+mod assets;
 mod build;
+mod font;
+mod sound;
+mod usage;
 
 use std::fs;
 use std::io;
@@ -8,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub use build::{Failure, Game, build};
 pub use rp_as3::Problem;
+pub use usage::{asset_endings, use_asset};
 
 /// Ends the name of the file that marks the folder of a project.
 pub const EXTENSION: &str = "rpproj";
@@ -15,7 +20,13 @@ const MAX_FILES: usize = 2000;
 const MAX_DEPTH: usize = 12;
 
 const EMPTY: &str = include_str!("../templates/Main.as");
-const DODGE: &str = include_str!("../../../examples/dodge/Dodge.as");
+
+/// The files of the finished game.
+const DODGE: [(&str, &[u8]); 3] = [
+    ("Dodge.as", include_bytes!("../../../examples/dodge/Dodge.as")),
+    ("assets/ship.png", include_bytes!("../../../examples/dodge/assets/ship.png")),
+    ("assets/hit.wav", include_bytes!("../../../examples/dodge/assets/hit.wav")),
+];
 
 /// What a new project starts with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,11 +77,16 @@ impl Project {
         let folder = parent.join(&name);
         // Fails if there is one, so nothing gets replaced.
         fs::create_dir(&folder)?;
-        let (main, text) = match template {
-            Template::Empty => ("Main.as", EMPTY),
-            Template::Dodge => ("Dodge.as", DODGE),
+        let files = match template {
+            Template::Empty => &[("Main.as", EMPTY.as_bytes())][..],
+            Template::Dodge => &DODGE[..],
         };
-        fs::write(folder.join(main), text)?;
+        for (name, data) in files {
+            let path = folder.join(name);
+            fs::create_dir_all(path.parent().unwrap_or(&folder))?;
+            fs::write(path, data)?;
+        }
+        let main = files[0].0;
         let path = folder.join(format!("{name}.{EXTENSION}"));
         fs::write(&path, format!("main = {main}\n"))?;
         Ok(path)
@@ -78,6 +94,39 @@ impl Project {
 
     /// All source files, sorted by name.
     pub fn sources(&self) -> Vec<PathBuf> {
+        self.find(|path| path.extension().is_some_and(|e| e == "as"))
+    }
+
+    /// Pictures, sounds and other files that code can use, sorted by name.
+    pub fn assets(&self) -> Vec<PathBuf> {
+        self.find(|path| usage::kind_of(path).is_some())
+    }
+
+    /// Copies a file into the project. Returns its new place.
+    pub fn add_asset(&self, path: &Path) -> io::Result<PathBuf> {
+        if usage::kind_of(path).is_none() {
+            let kinds = usage::asset_endings().join(", ");
+            return Err(invalid(format!("only these kinds of files can be added: {kinds}")));
+        }
+        // It may be here already.
+        let path = std::path::absolute(path)?;
+        if path.starts_with(&self.folder) {
+            return Ok(path);
+        }
+        let folder = self.folder.join("assets");
+        fs::create_dir_all(&folder)?;
+        let new = folder.join(path.file_name().unwrap_or_default());
+        let mut from = fs::File::open(&path)?;
+        // Fails if there is one, so nothing gets replaced.
+        let mut to = fs::File::create_new(&new).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => invalid("the project has a file with this name".into()),
+            _ => error,
+        })?;
+        io::copy(&mut from, &mut to)?;
+        Ok(new)
+    }
+
+    fn find(&self, is_wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let mut waiting = vec![(self.folder.clone(), 0)];
         while let Some((folder, depth)) = waiting.pop() {
@@ -87,7 +136,7 @@ impl Project {
                 // Links are left out, since they can lead in circles.
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() && !is_hidden && depth < MAX_DEPTH => waiting.push((path, depth + 1)),
-                    Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "as") => found.push(path),
+                    Ok(kind) if kind.is_file() && is_wanted(&path) => found.push(path),
                     _ => {}
                 }
                 if found.len() >= MAX_FILES {
@@ -185,5 +234,62 @@ mod tests {
         save(&path, b"package game.parts { public class Wheel { var x = ; } }").unwrap();
         let Err(Failure::Code { root, problems }) = build(&project.main) else { panic!("this has a mistake") };
         assert_eq!(root.join(&problems[0].file), path);
+    }
+
+    #[test]
+    fn files_go_into_the_game() {
+        let folder = Folder::new("embeds");
+        let project = Project::open(&Project::create(&folder.0, "a", Template::Empty).unwrap()).unwrap();
+        let assets = project.folder.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("ball.png"), b"\x89PNG").unwrap();
+        fs::write(assets.join("level.txt"), b"###").unwrap();
+        let main = r#"package {
+    import flash.display.*;
+    import mx.core.BitmapAsset;
+    public class Main extends Sprite {
+        [Embed(source="assets/ball.png")]
+        public static const Ball:Class;
+        [Embed(source = "assets/level.txt", mimeType="application/octet-stream")]
+        private var level:Class, other:int;
+        [Embed("missing.png")]
+        private var missing:Class;
+        [Embed("assets/level.txt")]
+        private var wrong:Class;
+    }
+}"#;
+        save(&project.main, main.as_bytes()).unwrap();
+        let Err(Failure::Code { problems, .. }) = build(&project.main) else { panic!("the kind of a file is unknown") };
+        assert_eq!((problems[0].line, problems.len()), (11, 1));
+        save(&project.main, main.replace("(\"assets/level", "(\"assets/ball.png\", x=\"").as_bytes()).unwrap();
+        let Err(Failure::Code { problems, .. }) = build(&project.main) else { panic!("a file is missing") };
+        assert_eq!((problems[0].line, problems.len()), (9, 1));
+        assert_eq!(problems[0].message, "there is no file missing.png");
+        fs::write(project.folder.join("missing.png"), b"\x89PNG").unwrap();
+        let movie = rp_swf::parse(&build(&project.main).unwrap().swf).unwrap();
+        let symbols: Vec<&str> = movie.symbols.iter().map(|s| s.1.as_str()).collect();
+        assert_eq!(symbols, ["Main_Ball", "Main_level", "Main_missing", "Main_wrong", "Main"]);
+        assert!(matches!(&movie.characters[&2], rp_swf::Character::Data(data) if data == b"###"));
+    }
+
+    #[test]
+    fn added_files_can_be_used() {
+        let folder = Folder::new("assets");
+        let project = Project::open(&Project::create(&folder.0, "a", Template::Empty).unwrap()).unwrap();
+        let outside = folder.0.join("level one.txt");
+        fs::write(&outside, b"###").unwrap();
+        let asset = project.add_asset(&outside).unwrap();
+        assert_eq!(asset, project.folder.join("assets").join("level one.txt"));
+        assert!(project.add_asset(&outside).is_err(), "nothing gets replaced");
+        assert_eq!(project.add_asset(&asset).unwrap(), asset);
+        assert!(project.add_asset(&project.main).is_err());
+        assert_eq!(project.assets(), [asset.as_path()]);
+
+        let text = fs::read_to_string(&project.main).unwrap();
+        let (text, _) = use_asset(&text, &project.main, &asset).unwrap();
+        save(&project.main, text.as_bytes()).unwrap();
+        let game = build(&project.main).unwrap_or_else(|e| panic!("{e}"));
+        let movie = rp_swf::parse(&game.swf).unwrap();
+        assert_eq!(movie.symbols[0].1, "Main_LevelOneData");
     }
 }

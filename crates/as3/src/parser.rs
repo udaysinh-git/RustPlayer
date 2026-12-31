@@ -17,6 +17,8 @@ pub fn parse(text: &str) -> Parsed<File> {
         no_in: false,
         file: File::default(),
         facts: vec![Facts::default()],
+        embed: None,
+        owner: String::new(),
     };
     parser.file()?;
     Ok(parser.file)
@@ -31,6 +33,11 @@ struct Parser {
     file: File,
     /// One for each function we are in.
     facts: Vec<Facts>,
+    /// An `[Embed]` that waits for its class or variable: where it is and what
+    /// it says.
+    embed: Option<(usize, Vec<(String, String)>)>,
+    /// The class we are in.
+    owner: String,
 }
 
 fn node(at: usize, kind: Expr) -> Node {
@@ -193,7 +200,7 @@ impl Parser {
                 self.item(false)?;
             }
         }
-        Ok(())
+        self.no_embed()
     }
 
     /// Names with dots between them.
@@ -240,6 +247,7 @@ impl Parser {
             self.file.classes.push(class);
             return Ok(());
         }
+        self.no_embed()?;
         if self.is_word("function") && self.word_follows() {
             self.advance();
             let name = self.name()?;
@@ -315,7 +323,7 @@ impl Parser {
 
     /// Notes such as `[SWF(width="640")]`. False if it is something else.
     fn settings(&mut self) -> Parsed<bool> {
-        let start = self.next;
+        let (start, at) = (self.next, self.at());
         self.advance();
         let Kind::Word(name) = self.token().kind.clone() else {
             self.next = start;
@@ -336,6 +344,9 @@ impl Parser {
                         _ => return self.fail("expected a value"),
                     };
                     found.push((word, value));
+                } else {
+                    // `[Embed("ball.png")]`
+                    found.push(("source".into(), word));
                 }
                 self.take(",");
             }
@@ -347,12 +358,81 @@ impl Parser {
         match name.as_str() {
             "SWF" => self.file.settings.extend(found),
             "Embed" => {
-                self.next = start;
-                return self.fail("[Embed] is not supported yet");
+                self.no_embed()?;
+                self.embed = Some((at, found));
             }
             _ => {}
         }
         Ok(true)
+    }
+
+    /// Complains about an `[Embed]` with nothing to go with.
+    fn no_embed(&mut self) -> Parsed<()> {
+        match self.embed.take() {
+            Some((at, _)) => Err(Fault { at, message: "[Embed] goes before a class or a variable of type Class".into() }),
+            None => Ok(()),
+        }
+    }
+
+    /// Notes that a class stands for a file.
+    fn add_embed(&mut self, class: &str, at: usize, options: Vec<(String, String)>) -> Parsed<Asset> {
+        let fail = |message: String| Err(Fault { at, message });
+        let find = |name: &str| options.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+        let Some(source) = find("source").filter(|s| !s.is_empty()) else {
+            return fail("[Embed] needs a file, such as [Embed(source=\"ball.png\")]".into());
+        };
+        let ending = source.rsplit_once('.').map(|(_, ending)| ending.to_lowercase()).unwrap_or_default();
+        let kind = match (find("mimeType").as_deref(), ending.as_str()) {
+            (Some("application/octet-stream"), _) => Asset::Data,
+            (Some("image/png" | "image/jpeg" | "image/jpg"), _) | (None, "png" | "jpg" | "jpeg") => Asset::Picture,
+            (Some("audio/mpeg" | "audio/mp3" | "audio/wav"), _) | (None, "mp3" | "wav") => Asset::Sound,
+            (Some("application/x-font" | "application/x-font-truetype" | "application/x-font-opentype"), _)
+            | (None, "ttf" | "otf") => Asset::Font,
+            (Some(other), _) => return fail(format!("files of type {other} cannot be embedded")),
+            (None, _) => {
+                return fail(format!(
+                    "{source} is not a picture (PNG, JPEG), sound (MP3, WAV) or font (TTF, OTF). \
+                     Add mimeType=\"application/octet-stream\" to embed it as plain data"
+                ));
+            }
+        };
+        let package = &self.file.package;
+        let class = if package.is_empty() { class.to_string() } else { format!("{package}.{class}") };
+        self.file.embeds.push(Embed { at, class, source, kind, options });
+        Ok(kind)
+    }
+
+    /// Makes a class for the file that a variable stands for.
+    fn embed_in(&mut self, variable: &mut Variable) -> Parsed<()> {
+        let Some((at, options)) = self.embed.take() else { return Ok(()) };
+        let is_class = matches!(&variable.kind, Type::Name(name) if name == "Class") || variable.kind == Type::Any;
+        if !is_class || variable.value.is_some() {
+            let message = "a variable with [Embed] has to be of type Class, without a value";
+            return Err(Fault { at: variable.at, message: message.into() });
+        }
+        // Flash's compiler makes the same names, and games look them up.
+        let name = format!("{}_{}", self.owner, variable.name);
+        let (base, flex) = match self.add_embed(&name, at, options)? {
+            Asset::Data => ("flash.utils.ByteArray", "mx.core.ByteArrayAsset"),
+            Asset::Picture => ("flash.display.Bitmap", "mx.core.BitmapAsset"),
+            Asset::Sound => ("flash.media.Sound", "mx.core.SoundAsset"),
+            Asset::Font => ("flash.text.Font", "mx.core.FontAsset"),
+        };
+        let uses_flex = self.file.imports.iter().any(|path| path == flex || path == "mx.core.*");
+        variable.value = Some(node(variable.at, Expr::Name(name.clone())));
+        self.file.classes.push(Class {
+            at,
+            name,
+            attributes: Attributes { access: Access::Public, ..Attributes::default() },
+            in_package: true,
+            is_interface: false,
+            is_made: true,
+            base: Some(if uses_flex { flex } else { base }.into()),
+            interfaces: Vec::new(),
+            members: Vec::new(),
+            facts: Facts::default(),
+        });
+        Ok(())
     }
 
     fn attributes(&mut self) -> Parsed<Attributes> {
@@ -415,6 +495,14 @@ impl Parser {
                 interfaces.push(self.path()?);
             }
         }
+        if let Some((at, options)) = self.embed.take() {
+            if base.is_none() || !in_package {
+                let message = "a class with [Embed] has to be in the package and extend Bitmap, Sound, Font or ByteArray";
+                return Err(Fault { at, message: message.into() });
+            }
+            self.add_embed(&name, at, options)?;
+        }
+        self.owner.clone_from(&name);
         self.expect("{")?;
         self.facts.push(Facts::default());
         let mut members = Vec::new();
@@ -436,9 +524,11 @@ impl Parser {
                 continue;
             }
             self.member(is_interface, &mut members)?;
+            self.no_embed()?;
         }
+        self.no_embed()?;
         let facts = self.facts.pop().unwrap_or_default();
-        Ok(Class { at, name, attributes, in_package, is_interface, base, interfaces, members, facts })
+        Ok(Class { at, name, attributes, in_package, is_interface, is_made: false, base, interfaces, members, facts })
     }
 
     fn member(&mut self, in_interface: bool, members: &mut Vec<Member>) -> Parsed<()> {
@@ -459,7 +549,8 @@ impl Parser {
             let constant = self.is_word("const");
             self.advance();
             loop {
-                let variable = self.variable()?;
+                let mut variable = self.variable()?;
+                self.embed_in(&mut variable)?;
                 members.push(Member::Variable { attributes: attributes.clone(), constant, variable });
                 if !self.take(",") {
                     return self.end_statement();

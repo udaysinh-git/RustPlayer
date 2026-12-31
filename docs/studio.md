@@ -24,9 +24,9 @@ People making a small 2D game alone or in a pair. Free engines such as Godot and
 
 Each step gives something that can be used.
 
-1. **Compiler.** ActionScript 3 source becomes a SWF. Started: see `crates/as3`.
-2. **Studio window.** Code editor, play button, output of `trace`, and errors that lead to their line. The game runs as a separate process, so a frozen game can be stopped.
-3. **Images and sounds.** Import them, place them on the stage, use them from code.
+1. **Compiler.** ActionScript 3 source becomes a SWF. Done, apart from XML literals and checking types: see `crates/as3`.
+2. **Studio window.** Code editor, play button, output of `trace`, and errors that lead to their line. The game runs as a separate process, so a frozen game can be stopped. Done.
+3. **Images and sounds.** Import them and use them from code. Done. Placing them on the stage by hand comes with the next step, which adds the stage.
 4. **Drawing.** Rectangle, oval, pen, brush and fills, with undo and recovery after a crash.
 5. **Timeline.** Layers, keyframes, nested symbols, frame scripts and labels, classic tweens, onion skin.
 6. **Shapes that cut and join,** and the paint bucket.

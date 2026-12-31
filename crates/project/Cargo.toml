@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 rp-as3.workspace = true
 rp-swf.workspace = true
+ttf-parser = "0.25"
