@@ -708,6 +708,9 @@ fn noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     Ok(Value::Undefined)
 }
 
+/// A square of the noise: where it is, and the slopes at its corners.
+type Cell = (f64, f64, [(f64, f64); 4]);
+
 fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let base = (number_arg(vm, args, 0, 1.0)?, number_arg(vm, args, 1, 1.0)?);
     let octaves = int_arg(vm, args, 2, 1)?.clamp(0, 16);
@@ -725,9 +728,7 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
         h ^= h >> 15;
         (h as f64 / u32::MAX as f64 * std::f64::consts::TAU).sin_cos()
     };
-    // Neighbouring pixels mostly share the same four corners.
-    let mut known = vec![(f64::NAN, f64::NAN, [(0.0, 0.0); 4]); 4 * 16];
-    let mut smooth = |x: f64, y: f64, channel: u32, octave: u32| {
+    let smooth = |known: &mut [Cell], x: f64, y: f64, channel: u32, octave: u32| {
         let (ix, iy) = (x.floor(), y.floor());
         let (fx, fy) = (x - ix, y - iy);
         let cell = &mut known[(channel * 16 + octave) as usize];
@@ -748,15 +749,20 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     };
     let target = own(vm, this)?;
     let mut target = target.borrow_mut();
-    let (width, height) = (target.pixels.width() as i32, target.pixels.height() as i32);
-    for y in 0..height {
-        for x in 0..width {
+    let (width, height) = (target.pixels.width() as usize, target.pixels.height() as usize);
+    let transparent = target.transparent;
+    let paint = |from: usize, pixels: &mut [Rgba]| {
+        // Neighbouring pixels mostly share the same four corners.
+        let mut known = vec![(f64::NAN, f64::NAN, [(0.0, 0.0); 4]); 4 * 16];
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = (index % width, from + index / width);
             let mut value = |channel: u32| {
                 let mut sum = 0.0;
                 let (mut scale, mut weight) = (1.0, 1.0);
                 for octave in 0..octaves {
                     let [ox, oy] = offsets.get(octave as usize).copied().unwrap_or_default();
                     let n = smooth(
+                        &mut known,
                         (x as f64 + ox) * scale / base.0.abs().max(1.0),
                         (y as f64 + oy) * scale / base.1.abs().max(1.0),
                         channel,
@@ -777,9 +783,28 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
                 let mut part = |bit: i32, n: u32| if channels & bit != 0 { value(n) } else { 0 };
                 a << 24 | part(1, 0) << 16 | part(2, 1) << 8 | part(4, 2)
             };
-            target.set(x, y, premultiply(color));
+            *pixel = premultiply(color);
+            if !transparent {
+                pixel[3] = 255;
+            }
         }
-    }
+    };
+    // Large pictures take long enough for the game to stop, so share the work.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = cores.min(16).min(width * height / 20_000 + 1);
+    let rows = height.div_ceil(threads).max(1);
+    let pixels = target.data_mut().as_chunks_mut::<4>().0;
+    std::thread::scope(|scope| {
+        let mut parts = pixels.chunks_mut(width * rows).enumerate();
+        let first = parts.next();
+        for (index, part) in parts {
+            let paint = &paint;
+            scope.spawn(move || paint(index * rows, part));
+        }
+        if let Some((_, part)) = first {
+            paint(0, part);
+        }
+    });
     Ok(Value::Undefined)
 }
 
