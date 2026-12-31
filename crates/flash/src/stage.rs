@@ -77,7 +77,7 @@ impl Library {
         let Some(Item::Other(Character::Bitmap(bitmap))) = self.characters.get(&id) else {
             return None;
         };
-        let picture = bitmap.decode().ok().and_then(Surface::new);
+        let picture = bitmap.decode().ok().and_then(Surface::from_image);
         self.pictures.borrow_mut().insert(id, picture.clone());
         picture
     }

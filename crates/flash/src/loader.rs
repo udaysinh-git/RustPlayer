@@ -97,7 +97,7 @@ fn open(vm: &mut Vm, load: Load, info: &Value) -> Res<bool> {
         host(vm).node_mut(id).info = Some(info_object);
         host(vm).loose.push(id);
     } else {
-        let picture = rp_swf::decode_image(&data).ok().and_then(Surface::new);
+        let picture = rp_swf::decode_image(&data).ok().and_then(Surface::from_image);
         let Some(picture) = picture else { return Ok(false) };
         let (width, height) = {
             let surface = picture.borrow();
