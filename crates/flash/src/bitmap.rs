@@ -1038,7 +1038,7 @@ mod tests {
     fn picture() -> Pixmap {
         let mut picture = Pixmap::new(40, 30).unwrap();
         for (n, pixel) in picture.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let n = n as u32 * 0x9E37_79B1;
+            let n = (n as u32).wrapping_mul(0x9E37_79B1);
             *pixel = premultiply(if n % 3 == 0 { n | 0xFF00_0000 } else { n });
         }
         picture
