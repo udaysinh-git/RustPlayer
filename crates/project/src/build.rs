@@ -1,52 +1,94 @@
 //! Makes SWF files from ActionScript 3 source.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
-use rp_as3::Source;
-
-use crate::Result;
+use rp_as3::{Problem, Source};
 
 const MAX_FILES: usize = 10_000;
 
-/// Compiles a file and everything it uses. Returns the finished SWF.
-pub fn build(main: &str) -> Result<Vec<u8>> {
-    let main = Path::new(main);
-    let first = read(main, None)?;
-    let outline = rp_as3::outline(&first).map_err(|p| p.to_string())?;
-    let class = outline.class.clone().ok_or("the first file needs a class to start with")?;
+pub struct Game {
+    pub swf: Vec<u8>,
+    /// The folder that names of source files start at.
+    pub root: PathBuf,
+}
+
+/// Why there is no game.
+#[derive(Debug)]
+pub enum Failure {
+    /// Mistakes in the code. The names of their files start at `root`.
+    Code { root: PathBuf, problems: Vec<Problem> },
+    Other(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code { problems, .. } => {
+                let lines: Vec<String> = problems.iter().map(Problem::to_string).collect();
+                write!(f, "{}", lines.join("\n"))
+            }
+            Self::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl Error for Failure {}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+/// Compiles a file and everything it uses.
+pub fn build(main: &Path) -> Result<Game> {
+    let main = std::path::absolute(main).map_err(|e| e.to_string())?;
+    let folder = main.parent().ok_or("this is not a file".to_string())?;
+    let first = read(&main, folder)?;
+    let outline = rp_as3::outline(&first)
+        .map_err(|problem| Failure::Code { root: folder.into(), problems: vec![problem] })?;
+    let class = outline.class.clone().ok_or("the first file needs a class to start with".to_string())?;
     if !outline.has_base {
         return Err(format!("{class} is where the game starts, so it has to extend Sprite or MovieClip").into());
     }
 
     // Folders follow packages, so the top is as many folders up as there are.
-    let mut root = main.parent().unwrap_or(Path::new("")).to_path_buf();
-    for _ in outline.package.split('.').filter(|p| !p.is_empty()) {
-        root = root.join("..");
+    let mut root = folder;
+    for part in outline.package.split('.').filter(|p| !p.is_empty()).rev() {
+        if root.file_name().is_none_or(|name| name != part) {
+            let message = format!("{} is not in the folder of its package, {}", main.display(), outline.package);
+            return Err(message.into());
+        }
+        root = root.parent().unwrap_or(root);
     }
+    let failure = |problems| Failure::Code { root: root.into(), problems };
+    let real = |path: &Path| std::fs::canonicalize(path).map_err(|e| format!("cannot open {}: {e}", path.display()));
     let mut settings: HashMap<String, String> = HashMap::new();
     settings.extend(outline.settings.iter().cloned());
 
+    let first = read(&main, root)?;
     let mut sources = vec![first];
-    let mut seen = HashSet::from([std::fs::canonicalize(main)?]);
+    let mut seen = HashSet::from([real(&main)?]);
     let mut waiting = vec![outline];
     while let Some(outline) = waiting.pop() {
-        for path in wanted(&root, &outline) {
-            if !path.is_file() || !seen.insert(std::fs::canonicalize(&path)?) {
+        for path in wanted(root, &outline) {
+            if !path.is_file() || !seen.insert(real(&path)?) {
                 continue;
             }
             if sources.len() == MAX_FILES {
-                return Err("this game has too many files".into());
+                return Err("this game has too many files".to_string().into());
             }
-            let source = read(&path, Some(&root))?;
-            waiting.push(rp_as3::outline(&source).map_err(|p| p.to_string())?);
+            let source = read(&path, root)?;
+            waiting.push(rp_as3::outline(&source).map_err(|p| failure(vec![p]))?);
             sources.push(source);
         }
     }
-    let script = rp_as3::compile(&sources).map_err(|problems| {
-        let lines: Vec<String> = problems.iter().map(|p| p.to_string()).collect();
-        format!("this game has mistakes in its code\n{}", lines.join("\n"))
-    })?;
+    let script = rp_as3::compile(&sources).map_err(failure)?;
 
     let number = |name: &str, default: f64| -> Result<f64> {
         let Some(text) = settings.get(name) else { return Ok(default) };
@@ -70,13 +112,13 @@ pub fn build(main: &str) -> Result<Vec<u8>> {
         script: &script,
         class: &class,
     };
-    Ok(program.write())
+    Ok(Game { swf: program.write(), root: root.into() })
 }
 
 /// Reads a file. Its name in messages starts at `root`.
-fn read(path: &Path, root: Option<&Path>) -> Result<Source> {
+fn read(path: &Path, root: &Path) -> Result<Source> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let name = root.and_then(|r| path.strip_prefix(r).ok()).or(path.file_name().map(Path::new)).unwrap_or(path);
+    let name = path.strip_prefix(root).unwrap_or(path);
     Ok(Source { name: name.display().to_string(), text: String::from_utf8_lossy(&bytes).into_owned() })
 }
 

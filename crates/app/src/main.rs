@@ -1,5 +1,4 @@
 mod audio;
-mod build;
 mod keys;
 mod playback;
 mod saves;
@@ -24,6 +23,7 @@ const MAX_FILE: u64 = 256 * 1024 * 1024;
 
 const USAGE: &str = "Usage:
   rustplayer <game>                        play a game
+  rustplayer test <game>                   play a game that is still being made
   rustplayer speed <game> <report.txt>     play a game and write down what takes time
   rustplayer build <Main.as> <out.swf>     make a game from ActionScript 3 source
   rustplayer info <game.swf>               show what a Flash file contains
@@ -75,7 +75,7 @@ fn run() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["info", path] => info(path),
-        ["build", path, out] => build::build(path).and_then(|swf| Ok(std::fs::write(out, swf)?)),
+        ["build", path, out] => build(path, out),
         ["trace", path] => trace(path, 1, None),
         ["trace", path, frames, ref rest @ ..] if rest.len() < 2 => match frames.parse() {
             Ok(frames) => trace(path, frames, rest.first().copied()),
@@ -91,8 +91,9 @@ fn run() -> ExitCode {
             Ok(frames) => sound(path, out, frames, rest.first().copied()),
             _ => Err("the number of frames must be 0 or more".into()),
         },
-        ["speed", path, report] => Watch::new(report).and_then(|w| play(path, Some(w))),
-        [path] if !path.starts_with('-') => play(path, None),
+        ["speed", path, report] => Watch::new(report).and_then(|w| play(path, Some(w), false)),
+        ["test", path] => play(path, None, true),
+        [path] if !path.starts_with('-') => play(path, None, false),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -127,9 +128,15 @@ fn load(data: &[u8], path: &str, saves: BTreeMap<String, Vec<u8>>) -> Result<Box
     }
 }
 
-fn play(path: &str, mut watch: Option<Watch>) -> Result<()> {
+fn build(main: &str, out: &str) -> Result<()> {
+    let game = rp_project::build(Path::new(main))?;
+    Ok(std::fs::write(out, game.swf)?)
+}
+
+/// A game that is `in_the_making` keeps its saved games when its file changes.
+fn play(path: &str, mut watch: Option<Watch>, in_the_making: bool) -> Result<()> {
     let data = read(path)?;
-    let folder = saves::Folder::new(path, &data);
+    let folder = saves::Folder::new(path, if in_the_making { path.as_bytes() } else { &data });
     let mut machine = load(&data, path, folder.read())?;
     let size = machine.size();
     let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy();

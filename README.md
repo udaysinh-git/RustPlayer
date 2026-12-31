@@ -41,10 +41,12 @@ CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares thei
 
 ### Making games
 
-A studio for making Flash games is planned: draw, animate on a timeline, write code and press a key to play. [The plan](docs/studio.md) explains what it will do and in which order. It starts from the bottom:
+RustPlayer Studio is for making Flash games. Today it is a code editor that checks your ActionScript 3 while you type and plays the game when you press Ctrl+Enter. Errors, also those from a running game, lead to their line. Drawing and animating come next; [the plan](docs/studio.md) has the order.
+
+![The studio with the code of an example game](docs/studio.png)
 
 - [x] Compile ActionScript 3 into a SWF file (`rustplayer build`)
-- [ ] Studio window with a code editor and a play button
+- [x] Studio window with a code editor and a play button (`rustplayer-studio`)
 - [ ] Images and sounds
 - [ ] Drawing
 - [ ] Timeline, symbols and tweens
@@ -63,6 +65,8 @@ Each system needs its own engine, so they are added one at a time.
 ## Try it
 
 There are no releases yet. Open the latest successful run on the [Actions page](https://github.com/udaysinh-git/RustPlayer/actions/workflows/ci.yml) while signed in to GitHub, and download `rustplayer-Windows` or `rustplayer-Linux`. To build it yourself, run `cargo build --release`.
+
+For the studio, run `rustplayer-studio` from the same download and keep it in one folder with `rustplayer`, which plays the games.
 
 ```
 rustplayer game.swf                 play a file
@@ -103,6 +107,8 @@ The player does not run in an operating system sandbox, and nobody has audited i
 | `crates/swf` | SWF file reader and writer |
 | `crates/as3` | ActionScript 3 compiler |
 | `crates/avm2` | ActionScript 3 engine |
+| `crates/project` | Projects of games in the making |
+| `crates/studio` | Studio window |
 | `crates/flash` | Flash display list, events, input, drawing, text and sound |
 | `crates/chip8` | CHIP-8 engine |
 | `crates/app` | Window, keyboard, sound output, saved files and command line |

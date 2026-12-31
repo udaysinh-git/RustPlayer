@@ -15,6 +15,7 @@ unsafe_code = "forbid"
 rp-core = { path = "crates/core" }
 rp-swf = { path = "crates/swf" }
 rp-as3 = { path = "crates/as3" }
+rp-project = { path = "crates/project" }
 rp-avm2 = { path = "crates/avm2" }
 rp-flash = { path = "crates/flash" }
 rp-chip8 = { path = "crates/chip8" }

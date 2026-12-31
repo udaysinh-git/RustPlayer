@@ -76,6 +76,12 @@ jobs:
         timeout-minutes: 8
         if: runner.os == 'Linux' && !cancelled()
         run: bash .github/scripts/compile.sh target/release/rustplayer compiler.txt
+      - name: Studio
+        timeout-minutes: 4
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          sudo apt-get install -y xvfb xdotool imagemagick libgl1-mesa-dri libegl1 libgl1 libxkbcommon-x11-0
+          bash .github/scripts/studio.sh target/release samples
       - name: Example game
         if: runner.os == 'Linux' && !cancelled()
         run: |
@@ -100,3 +106,5 @@ jobs:
           path: |
             target/release/rustplayer
             target/release/rustplayer.exe
+            target/release/rustplayer-studio
+            target/release/rustplayer-studio.exe

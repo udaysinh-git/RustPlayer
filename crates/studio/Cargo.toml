@@ -1,0 +1,18 @@
+[package]
+name = "rustplayer-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rp-project.workspace = true
+rfd = "0.18"
+
+[dependencies.eframe]
+version = "0.38"
+default-features = false
+features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"]
