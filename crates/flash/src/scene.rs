@@ -638,9 +638,17 @@ mod tests {
             let mut whole = vec![1; width * height];
             let fit = Fit::new(scene.size, (width, height));
             scene.paint_rows(&scene.painter(fit), fit, width, 0, &mut whole);
-            let far = |a: &u32, b: &u32| a.to_be_bytes().iter().zip(b.to_be_bytes()).any(|(a, b)| a.abs_diff(b) > 8);
-            let wrong = parts.iter().zip(&whole).filter(|(a, b)| far(a, b)).count();
-            assert!(wrong * 500 < whole.len(), "{wrong} pixels differ at {width} x {height}");
+            // Curves cut by the edge of a strip are approximated in shorter pieces,
+            // which moves a few of the 16 samples in a pixel on their outline.
+            let gap = |a: u32, b: u32| {
+                let pairs = a.to_be_bytes().into_iter().zip(b.to_be_bytes());
+                pairs.map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0)
+            };
+            let gaps: Vec<u8> = parts.iter().zip(&whole).map(|(a, b)| gap(*a, *b)).collect();
+            let place = |at: usize| (at % width, at / width, gaps[at]);
+            let wrong: Vec<_> = (0..gaps.len()).filter(|at| gaps[*at] > 48).map(place).collect();
+            assert!(wrong.is_empty(), "{} at {width} x {height}: {:?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+            assert!(gaps.iter().filter(|gap| **gap > 8).count() * 50 < gaps.len());
             // The background, and the bars around it if the shape is different.
             assert_eq!(parts[fit.top * width + fit.left], 0xFF_FFFF);
             assert_eq!(parts[0], if fit.top + fit.left > 0 { 0 } else { 0xFF_FFFF });

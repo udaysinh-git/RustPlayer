@@ -61,7 +61,7 @@ impl Look {
 type Rgba = [u8; 4];
 
 impl Surface {
-    pub fn new(image: rp_swf::Image) -> Option<Picture> {
+    pub fn from_image(image: rp_swf::Image) -> Option<Picture> {
         let size = IntSize::from_wh(image.width as u32, image.height as u32)?;
         let transparent = image.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
         let pixels = Arc::new(Pixmap::from_vec(image.pixels, size)?);
