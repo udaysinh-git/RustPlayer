@@ -6,7 +6,7 @@ A desktop player for old Flash games (`.swf`) and console games, with its engine
 
 Adobe ended support for Flash Player in December 2020 and blocked Flash content from running in it in January 2021. RustPlayer is being built to play those games without the original plugin.
 
-It targets Windows and Linux. macOS may come later.
+It targets Windows and Linux. macOS may come later. On Intel and AMD it needs a processor with SSE4.2, which nearly all sold since 2010 have.
 
 **Expect most Flash games to break.** The Happy Wheels demo is the first game someone has played through a level in RustPlayer, and its levels ran below full speed when last measured. No other full game has been tried yet. Games written in ActionScript 1 or 2, which covers most Flash games made before 2007, do not run their code at all.
 
@@ -113,7 +113,7 @@ The player does not run in an operating system sandbox, and nobody has audited i
 | `crates/chip8` | CHIP-8 engine |
 | `crates/app` | Window, keyboard, sound output, saved files and command line |
 
-Window handling comes from [minifb](https://github.com/emoon/rust_minifb), path drawing from [tiny-skia](https://github.com/linebender/tiny-skia), MP3 decoding from [nanomp3](https://crates.io/crates/nanomp3) and sound output from [cpal](https://github.com/RustAudio/cpal). Text that asks for a system font is drawn with the bundled [Liberation fonts](crates/flash/fonts), which have their own [licence](crates/flash/fonts/LICENSE). CI also draws sample files from the [Ruffle](https://github.com/ruffle-rs/ruffle) test suite for comparison with the original Flash Player. No Ruffle code is used here.
+Window handling comes from [minifb](https://github.com/emoon/rust_minifb), paths, outlines and masks from [tiny-skia](https://github.com/linebender/tiny-skia), MP3 decoding from [nanomp3](https://crates.io/crates/nanomp3) and sound output from [cpal](https://github.com/RustAudio/cpal). Text that asks for a system font is drawn with the bundled [Liberation fonts](crates/flash/fonts), which have their own [licence](crates/flash/fonts/LICENSE). CI also draws sample files from the [Ruffle](https://github.com/ruffle-rs/ruffle) test suite for comparison with the original Flash Player. No Ruffle code is used here.
 
 ## Licence
 
