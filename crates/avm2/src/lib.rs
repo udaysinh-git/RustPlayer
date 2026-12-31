@@ -4,6 +4,7 @@
 mod abc;
 pub mod builtins;
 mod interp;
+mod lower;
 pub mod value;
 pub mod vm;
 

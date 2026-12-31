@@ -65,17 +65,18 @@ pub struct PropName {
     /// `*`, used by XML.
     pub any: bool,
     /// The tables this name was last found in, and where.
-    cache: Cell<[(u32, Prop); 2]>,
+    cache: [Cell<(u32, Prop)>; 2],
 }
 
 impl PropName {
     pub fn new(ns: Rc<[Ns]>, key: Key) -> Self {
-        Self { ns, key, attribute: false, any: false, cache: Cell::new([(0, Prop::Slot(0, false)); 2]) }
+        Self { ns, key, attribute: false, any: false, cache: [const { Cell::new((0, Prop::Slot(0, false))) }; 2] }
     }
 
     /// Where this name is in a table it was found in before.
+    #[inline]
     fn known(&self, table: u32) -> Option<Prop> {
-        self.cache.get().iter().find(|(id, _)| *id == table).map(|(_, prop)| *prop)
+        self.cache.iter().map(Cell::get).find(|(id, _)| *id == table).map(|(_, prop)| prop)
     }
 
     pub fn public(name: &str) -> Self {
@@ -292,7 +293,7 @@ pub struct Unit {
     pub namespaces: Vec<Ns>,
     pub domain: usize,
     /// Code of each method that has run.
-    pub code: Vec<OnceCell<Box<crate::interp::Decoded>>>,
+    pub code: Vec<OnceCell<Box<crate::lower::Decoded>>>,
     pub activations: RefCell<HashMap<(u32, u32), Rc<VTable>>>,
     /// Global object of each script once it has started.
     pub globals: RefCell<Vec<Option<Obj>>>,
@@ -463,7 +464,7 @@ impl Vm {
         self.error("TypeError", id, message)
     }
 
-    fn null_error(&mut self, value: &Value) -> Throw {
+    pub fn null_error(&mut self, value: &Value) -> Throw {
         if matches!(value, Value::Undefined) {
             self.type_error(1010, "A term is undefined and has no properties.")
         } else {
@@ -497,10 +498,12 @@ impl Vm {
 
     // ----- Objects -----
 
+    #[inline]
     pub fn get(&self, object: Obj) -> &Object {
         self.objects[object.0 as usize].as_ref().expect("live object")
     }
 
+    #[inline]
     pub fn get_mut(&mut self, object: Obj) -> &mut Object {
         self.objects[object.0 as usize].as_mut().expect("live object")
     }
@@ -666,7 +669,7 @@ impl Vm {
             return None;
         }
         let prop = vt.find(&name.ns, text)?;
-        name.cache.set([(vt.id, prop), name.cache.get()[0]]);
+        name.cache[1].set(name.cache[0].replace((vt.id, prop)));
         Some(prop)
     }
 
@@ -678,6 +681,7 @@ impl Vm {
     }
 
     /// The variable with a name that was looked up on this kind of object before.
+    #[inline]
     pub fn known_slot(&self, target: &Value, name: &PropName) -> Option<&Value> {
         let object = self.get(target.object()?);
         match name.known(object.vt.id)? {
@@ -688,6 +692,7 @@ impl Vm {
 
     /// Sets a variable that was looked up before, if the value needs no more
     /// than a simple check. Hands the value back otherwise.
+    #[inline]
     fn set_known(
         &mut self,
         target: &Value,
@@ -709,26 +714,31 @@ impl Vm {
             }
             None => None,
         };
-        let fits = match (kind, &value) {
-            (Some(Kind::Any), _)
-            | (Some(Kind::Number), Value::Number(_))
-            | (Some(Kind::Int), Value::Int(_))
-            | (Some(Kind::Uint), Value::Uint(_))
-            | (Some(Kind::Bool), Value::Bool(_))
-            | (Some(Kind::Str), Value::Str(_) | Value::Null)
-            | (Some(Kind::Class(_)), Value::Null) => true,
-            (Some(Kind::Number), Value::Int(n)) => {
-                value = Value::Number(*n as f64);
-                true
-            }
-            (Some(Kind::Class(id)), Value::Object(v)) => self.get(*v).vt.class == id,
-            _ => false,
-        };
-        if !fits {
+        if let (Some(Kind::Number), Value::Int(n)) = (kind, &value) {
+            value = Value::Number(*n as f64);
+        }
+        if !kind.is_some_and(|kind| self.fits(&value, kind)) {
             return Err(value);
         }
         self.get_mut(*o).slots[slot as usize] = value;
         Ok(())
+    }
+
+    /// Whether a variable can take a value as it is. No does not mean that
+    /// it cannot take it at all.
+    #[inline]
+    pub fn fits(&self, value: &Value, kind: Kind) -> bool {
+        match (kind, value) {
+            (Kind::Any, _)
+            | (Kind::Number, Value::Number(_))
+            | (Kind::Int, Value::Int(_))
+            | (Kind::Uint, Value::Uint(_))
+            | (Kind::Bool, Value::Bool(_))
+            | (Kind::Str, Value::Str(_) | Value::Null)
+            | (Kind::Class(_), Value::Null) => true,
+            (Kind::Class(id), Value::Object(o)) => self.get(*o).vt.class == id,
+            _ => false,
+        }
     }
 
     pub fn get_property(&mut self, target: &Value, name: &PropName) -> Res<Value> {
@@ -903,6 +913,7 @@ impl Vm {
         self.store(target, name, value, true)
     }
 
+    #[inline]
     fn store(&mut self, target: &Value, name: &PropName, value: Value, init: bool) -> Res<()> {
         let value = match self.set_known(target, name, value, init) {
             Ok(()) => return Ok(()),
@@ -1086,6 +1097,13 @@ impl Vm {
     }
 
     pub fn call_property(&mut self, target: &Value, name: &PropName, args: &[Value]) -> Res<Value> {
+        if let Value::Object(o) = target {
+            let table = &self.get(*o).vt;
+            if let Some(Prop::Method(m)) = name.known(table.id) {
+                let method = table.methods[m as usize].clone();
+                return self.call(&method, target, args);
+            }
+        }
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
         let prop = self.find(&vt, name);
         if let Some(Prop::Method(m)) = prop {
@@ -1153,6 +1171,7 @@ impl Vm {
         self.coerce_kind(value.clone(), Kind::Class(id))
     }
 
+    #[inline]
     pub fn call(&mut self, func: &Rc<Func>, this: &Value, args: &[Value]) -> Res<Value> {
         if self.depth >= MAX_DEPTH {
             return Err(self.stack_overflow());
@@ -1898,7 +1917,12 @@ impl Vm {
         Ok(kind)
     }
 
+    #[inline]
     pub fn coerce(&mut self, value: Value, unit: &Rc<Unit>, type_name: u32) -> Res<Value> {
+        let known = unit.names.get(type_name as usize).and_then(|n| n.kind.get());
+        if known.is_some_and(|kind| self.fits(&value, kind)) {
+            return Ok(value);
+        }
         let kind = self.resolve_kind(unit, type_name)?;
         self.coerce_kind(value, kind)
     }
