@@ -639,14 +639,15 @@ mod tests {
             let fit = Fit::new(scene.size, (width, height));
             scene.paint_rows(&scene.painter(fit), fit, width, 0, &mut whole);
             // Curves cut by the edge of a strip are approximated in shorter pieces,
-            // which moves a few of the 16 samples in a pixel on their outline.
+            // which moves their outline by up to one of the 4 rows of samples in a
+            // pixel, a difference of 64.
             let gap = |a: u32, b: u32| {
                 let pairs = a.to_be_bytes().into_iter().zip(b.to_be_bytes());
                 pairs.map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0)
             };
             let gaps: Vec<u8> = parts.iter().zip(&whole).map(|(a, b)| gap(*a, *b)).collect();
             let place = |at: usize| (at % width, at / width, gaps[at]);
-            let wrong: Vec<_> = (0..gaps.len()).filter(|at| gaps[*at] > 48).map(place).collect();
+            let wrong: Vec<_> = (0..gaps.len()).filter(|at| gaps[*at] > 66).map(place).collect();
             assert!(wrong.is_empty(), "{} at {width} x {height}: {:?}", wrong.len(), &wrong[..wrong.len().min(40)]);
             assert!(gaps.iter().filter(|gap| **gap > 8).count() * 50 < gaps.len());
             // The background, and the bars around it if the shape is different.
