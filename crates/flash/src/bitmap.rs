@@ -169,7 +169,7 @@ impl Wide {
     pub fn over(self, below: Self) -> Self {
         let n = self.0 + below.share(255 - self.alpha()).0;
         // Colours brighter than their alpha allows could add up to too much.
-        Self((n | (n >> 8 & Self::ONE) * 255) & Self::LOW)
+        Self((n | ((n >> 8 & Self::ONE) * 255)) & Self::LOW)
     }
 }
 
