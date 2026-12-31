@@ -175,6 +175,8 @@ pub struct Class {
     pub attributes: Attributes,
     pub in_package: bool,
     pub is_interface: bool,
+    /// It is not in the source, but stands for an embedded file.
+    pub is_made: bool,
     pub base: Option<String>,
     pub interfaces: Vec<String>,
     pub members: Vec<Member>,
@@ -199,6 +201,26 @@ pub enum Address {
     Like(String),
 }
 
+/// What to make of an embedded file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asset {
+    Data,
+    Picture,
+    Sound,
+    Font,
+}
+
+/// A file that belongs in the game, from `[Embed(source="ball.png")]`.
+#[derive(Debug)]
+pub struct Embed {
+    pub at: usize,
+    /// Package and name of the class that stands for it.
+    pub class: String,
+    pub source: String,
+    pub kind: Asset,
+    pub options: Vec<(String, String)>,
+}
+
 /// `namespace name = "address"`
 #[derive(Debug)]
 pub struct Space {
@@ -219,4 +241,5 @@ pub struct File {
     pub variables: Vec<Global<(String, Type, bool)>>,
     pub statements: Vec<Statement>,
     pub settings: Vec<(String, String)>,
+    pub embeds: Vec<Embed>,
 }

@@ -41,18 +41,18 @@ CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares thei
 
 ### Making games
 
-RustPlayer Studio is for making Flash games. Today it is a code editor that checks your ActionScript 3 while you type and plays the game when you press Ctrl+Enter. Errors, also those from a running game, lead to their line. Drawing and animating come next; [the plan](docs/studio.md) has the order.
+RustPlayer Studio is for making Flash games. Today it is a code editor that checks your ActionScript 3 while you type and plays the game when you press Ctrl+Enter. Errors, also those from a running game, lead to their line. Drop pictures, sounds, fonts and data files on the window, then click one to use it in your code. Drawing and animating come next; [the plan](docs/studio.md) has the order.
 
 ![The studio with the code of an example game](docs/studio.png)
 
 - [x] Compile ActionScript 3 into a SWF file (`rustplayer build`)
 - [x] Studio window with a code editor and a play button (`rustplayer-studio`)
-- [ ] Images and sounds
+- [x] Pictures, sounds and fonts (PNG, JPEG, MP3, WAV, TTF, OTF)
 - [ ] Drawing
 - [ ] Timeline, symbols and tweens
 - [ ] Export as a program that runs without RustPlayer
 
-The compiler covers classes, interfaces, closures, packages, exceptions, vectors and namespaces. It does not support XML literals or `[Embed]` yet, and it does not check types. There is a small example game in [examples/dodge](examples/dodge/Dodge.as).
+The compiler covers classes, interfaces, closures, packages, exceptions, vectors, namespaces and files inside the game with `[Embed]`. It does not support XML literals yet, and it does not check types. There is a small example game in [examples/dodge](examples/dodge/Dodge.as).
 
 ### Other systems
 

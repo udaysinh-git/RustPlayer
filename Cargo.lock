@@ -2737,6 +2737,7 @@ version = "0.1.0"
 dependencies = [
  "rp-as3",
  "rp-swf",
+ "ttf-parser",
 ]
 
 [[package]]

@@ -13,6 +13,8 @@ mod tree;
 use std::collections::HashSet;
 use std::fmt;
 
+pub use tree::Asset;
+
 /// One file of source.
 pub struct Source {
     pub name: String,
@@ -103,6 +105,21 @@ pub struct Outline {
     pub words: HashSet<String>,
     /// Settings from `[SWF(width="640", ...)]`.
     pub settings: Vec<(String, String)>,
+    pub embeds: Vec<Embed>,
+}
+
+/// A file that has to be in the game too.
+#[derive(Debug)]
+pub struct Embed {
+    /// Package and name of the class that stands for it.
+    pub class: String,
+    /// Its path, from the folder of the source file.
+    pub source: String,
+    pub kind: Asset,
+    /// Everything in the brackets, such as `fontName`.
+    pub options: Vec<(String, String)>,
+    /// Where it was asked for, with an empty message.
+    pub place: Problem,
 }
 
 pub fn outline(source: &Source) -> Result<Outline, Problem> {
@@ -112,7 +129,8 @@ pub fn outline(source: &Source) -> Result<Outline, Problem> {
 fn outline_here(source: &Source) -> Result<Outline, Problem> {
     let file = parser::parse(&source.text).map_err(|fault| problem(source, fault))?;
     let words = lexer::words(&source.text);
-    let class = file.classes.iter().find(|c| c.in_package).or(file.classes.first());
+    let mut classes = file.classes.iter().filter(|c| !c.is_made);
+    let class = classes.clone().find(|c| c.in_package).or_else(|| classes.next());
     let has_base = class.is_some_and(|c| c.base.is_some());
     let class = class.map(|c| {
         if c.in_package && !file.package.is_empty() {
@@ -121,5 +139,13 @@ fn outline_here(source: &Source) -> Result<Outline, Problem> {
             c.name.clone()
         }
     });
-    Ok(Outline { class, has_base, package: file.package, imports: file.imports, words, settings: file.settings })
+    let embeds = file.embeds.into_iter().map(|e| Embed {
+        class: e.class,
+        source: e.source,
+        kind: e.kind,
+        options: e.options,
+        place: problem(source, Fault { at: e.at, message: String::new() }),
+    });
+    let embeds = embeds.collect();
+    Ok(Outline { class, has_base, package: file.package, imports: file.imports, words, settings: file.settings, embeds })
 }

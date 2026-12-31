@@ -58,6 +58,15 @@ impl Document {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.changed = Some(Instant::now());
+    }
+
     pub fn is_changed(&self) -> bool {
         self.changed.is_some()
     }

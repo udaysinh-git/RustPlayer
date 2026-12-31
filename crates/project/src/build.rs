@@ -5,9 +5,15 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use rp_as3::{Problem, Source};
+use rp_as3::{Embed, Problem, Source};
+use rp_swf::write::Asset;
+
+use crate::assets;
 
 const MAX_FILES: usize = 10_000;
+
+/// Classes that code for Adobe's compiler expects behind embedded files.
+const FLEX: &str = include_str!("../templates/flex.as");
 
 pub struct Game {
     pub swf: Vec<u8>,
@@ -72,10 +78,17 @@ pub fn build(main: &Path) -> Result<Game> {
     settings.extend(outline.settings.iter().cloned());
 
     let first = read(&main, root)?;
+    let mut outline = outline;
+    outline.embeds.iter_mut().for_each(|embed| embed.place.file.clone_from(&first.name));
     let mut sources = vec![first];
     let mut seen = HashSet::from([real(&main)?]);
-    let mut waiting = vec![outline];
-    while let Some(outline) = waiting.pop() {
+    let mut waiting = vec![(outline, main.clone())];
+    let mut embeds: Vec<(Embed, PathBuf)> = Vec::new();
+    let mut uses_flex = false;
+    while let Some((mut outline, path)) = waiting.pop() {
+        let folder = path.parent().unwrap_or(root);
+        embeds.extend(outline.embeds.drain(..).map(|embed| (embed, folder.to_path_buf())));
+        uses_flex |= outline.imports.iter().any(|import| import.starts_with("mx.core."));
         for path in wanted(root, &outline) {
             if !path.is_file() || !seen.insert(real(&path)?) {
                 continue;
@@ -84,11 +97,29 @@ pub fn build(main: &Path) -> Result<Game> {
                 return Err("this game has too many files".to_string().into());
             }
             let source = read(&path, root)?;
-            waiting.push(rp_as3::outline(&source).map_err(|p| failure(vec![p]))?);
+            waiting.push((rp_as3::outline(&source).map_err(|p| failure(vec![p]))?, path));
             sources.push(source);
         }
     }
+    // Some people have the real ones.
+    if uses_flex && !root.join("mx/core").is_dir() {
+        sources.push(Source { name: "mx.core".into(), text: FLEX.into() });
+    }
     let script = rp_as3::compile(&sources).map_err(failure)?;
+    if embeds.len() > MAX_FILES {
+        return Err("this game has too many files".to_string().into());
+    }
+    let mut assets = Vec::new();
+    let mut problems = Vec::new();
+    for (embed, folder) in embeds {
+        match assets::load(&embed, &folder, root) {
+            Ok(content) => assets.push(Asset { class: embed.class, content }),
+            Err(message) => problems.push(Problem { message, ..embed.place }),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(failure(problems));
+    }
 
     let number = |name: &str, default: f64| -> Result<f64> {
         let Some(text) = settings.get(name) else { return Ok(default) };
@@ -111,6 +142,7 @@ pub fn build(main: &Path) -> Result<Game> {
         background: [r, g, b],
         script: &script,
         class: &class,
+        assets: &assets,
     };
     Ok(Game { swf: program.write(), root: root.into() })
 }
