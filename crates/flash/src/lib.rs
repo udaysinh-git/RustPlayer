@@ -375,6 +375,9 @@ fn draw_picture(
     mask: Option<&Mask>,
 ) {
     let _span = meter::part("draw: pictures");
+    if bitmap::blit(&surface.pixels, canvas, view.pre_scale(TWIPS, TWIPS), smooth, color, mask) {
+        return;
+    }
     let quality = if smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
     let place = view.pre_scale(TWIPS, TWIPS);
     let mut paint = PixmapPaint { quality, ..PixmapPaint::default() };

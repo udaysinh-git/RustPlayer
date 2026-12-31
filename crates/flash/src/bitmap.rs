@@ -6,7 +6,7 @@ use std::rc::Rc;
 use rp_avm2::builtins::{arg, array, bytes, int_arg, nothing, number_arg, text_arg};
 use rp_avm2::{Kind as Type, Native, Res, Value, Vm};
 use rp_swf::ColorTransform;
-use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{IntSize, Mask, Pixmap, PixmapPaint, Transform};
 
 use crate::geom::{self, make, read_color, read_matrix};
 use crate::stage::{self, Kind, host, node_of, player};
@@ -103,6 +103,107 @@ pub fn tint(pixels: &Pixmap, color: ColorTransform) -> Pixmap {
         *pixel = recolor(*pixel, color);
     }
     copy
+}
+
+/// Where the pixels of one row or column of the canvas are in a picture: two
+/// neighbours, and how much of the second one to use out of 256.
+struct Line {
+    from: usize,
+    places: Vec<(usize, usize, u32)>,
+}
+
+impl Line {
+    fn new(length: u32, size: u32, scale: f32, start: f32, smooth: bool) -> Self {
+        let at = |n: u32| (n as f32 + 0.5 - start) / scale;
+        let mut inside = (0..length).filter(|n| (0.0..size as f32).contains(&at(*n)));
+        let from = inside.next();
+        let last = size as i32 - 1;
+        let place = |n: u32| {
+            if !smooth {
+                let index = at(n) as usize;
+                return (index, index, 0);
+            }
+            let middle = at(n) - 0.5;
+            let index = middle.floor();
+            let near = |i: i32| i.clamp(0, last) as usize;
+            (near(index as i32), near(index as i32 + 1), ((middle - index) * 256.0) as u32)
+        };
+        Self { from: from.unwrap_or(0) as usize, places: from.into_iter().chain(inside).map(place).collect() }
+    }
+}
+
+/// Mixes two colours: `part` of 256 of the second.
+fn mix(a: Rgba, b: Rgba, part: u32) -> Rgba {
+    std::array::from_fn(|i| ((a[i] as u32 * (256 - part) + b[i] as u32 * part + 128) >> 8) as u8)
+}
+
+/// Draws a picture that is not rotated, which is much faster than the general
+/// way. Returns false if this cannot be done.
+pub fn blit(
+    picture: &Pixmap,
+    canvas: &mut Pixmap,
+    place: Transform,
+    smooth: bool,
+    color: ColorTransform,
+    mask: Option<&Mask>,
+) -> bool {
+    const TINY: f32 = 1e-5;
+    if place.kx.abs() > TINY || place.ky.abs() > TINY || place.sx.abs().min(place.sy.abs()) < TINY {
+        return false;
+    }
+    let same_size = |n: f32| (n.abs() - 1.0).abs() < 1e-4;
+    let [sx, sy] = [place.sx, place.sy].map(|n| if same_size(n) { n.signum() } else { n });
+    let smooth = smooth && !(same_size(sx) && same_size(sy));
+    let columns = Line::new(canvas.width(), picture.width(), sx, place.tx, smooth);
+    let rows = Line::new(canvas.height(), picture.height(), sy, place.ty, smooth);
+    let Some(&(first, ..)) = columns.places.first() else { return true };
+    let count = columns.places.len();
+    let opacity = (color.multiply[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let tinted = color.multiply[..3] != [1.0; 3] || color.add != [0.0; 4];
+    let plain = !tinted && opacity == 255 && mask.is_none();
+    let (wide, canvas_wide) = (picture.width() as usize, canvas.width() as usize);
+    let pixels = picture.data().as_chunks::<4>().0;
+    let canvas = canvas.data_mut().as_chunks_mut::<4>().0;
+    let paint = |out: &mut Rgba, pixel: Rgba| match pixel[3] {
+        0 => {}
+        255 => *out = pixel,
+        _ => *out = over(*out, pixel),
+    };
+    for (index, &(top, bottom, down)) in rows.places.iter().enumerate() {
+        let start = (rows.from + index) * canvas_wide + columns.from;
+        let out = &mut canvas[start..start + count];
+        let (top, bottom) = (&pixels[top * wide..][..wide], &pixels[bottom * wide..][..wide]);
+        if plain && !smooth && sx == 1.0 && first + count <= wide {
+            for (out, pixel) in out.iter_mut().zip(&top[first..]) {
+                paint(out, *pixel);
+            }
+            continue;
+        }
+        let cover = mask.map(|m| &m.data()[start..start + count]);
+        for (index, (out, &(left, right, across))) in out.iter_mut().zip(&columns.places).enumerate() {
+            let mut pixel = if smooth {
+                let above = mix(top[left], top[right], across);
+                mix(above, mix(bottom[left], bottom[right], across), down)
+            } else {
+                top[left]
+            };
+            if !plain {
+                let cover = cover.map_or(255, |c| c[index] as u32);
+                if cover == 0 {
+                    continue;
+                }
+                let mut share = cover;
+                if tinted {
+                    pixel = recolor(pixel, color);
+                } else {
+                    share = (share * opacity + 127) / 255;
+                }
+                pixel = pixel.map(|n| ((n as u32 * share + 127) / 255) as u8);
+            }
+            paint(out, pixel);
+        }
+    }
+    true
 }
 
 pub fn picture_of(vm: &Vm, value: &Value) -> Option<Picture> {
@@ -530,11 +631,20 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
         h ^= h >> 15;
         (h as f64 / u32::MAX as f64 * std::f64::consts::TAU).sin_cos()
     };
-    let smooth = |x: f64, y: f64, salt: u32| {
+    // Neighbouring pixels mostly share the same four corners.
+    let mut known = vec![(f64::NAN, f64::NAN, [(0.0, 0.0); 4]); 4 * 16];
+    let mut smooth = |x: f64, y: f64, channel: u32, octave: u32| {
         let (ix, iy) = (x.floor(), y.floor());
         let (fx, fy) = (x - ix, y - iy);
-        let corner = |dx: i64, dy: i64| {
-            let (gx, gy) = gradient(ix as i64 + dx, iy as i64 + dy, salt);
+        let cell = &mut known[(channel * 16 + octave) as usize];
+        if (cell.0, cell.1) != (ix, iy) {
+            let salt = channel * 31 + octave;
+            let around = [(0, 0), (1, 0), (0, 1), (1, 1)];
+            let corners = around.map(|(dx, dy)| gradient(ix as i64 + dx, iy as i64 + dy, salt));
+            *cell = (ix, iy, corners);
+        }
+        let corner = |dx: usize, dy: usize| {
+            let (gx, gy) = cell.2[dx + dy * 2];
             gx * (fx - dx as f64) + gy * (fy - dy as f64)
         };
         let ease = |t: f64| t * t * (3.0 - 2.0 * t);
@@ -547,7 +657,7 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let (width, height) = (target.pixels.width() as i32, target.pixels.height() as i32);
     for y in 0..height {
         for x in 0..width {
-            let value = |channel: u32| {
+            let mut value = |channel: u32| {
                 let mut sum = 0.0;
                 let (mut scale, mut weight) = (1.0, 1.0);
                 for octave in 0..octaves {
@@ -555,7 +665,8 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
                     let n = smooth(
                         (x as f64 + ox) * scale / base.0.abs().max(1.0),
                         (y as f64 + oy) * scale / base.1.abs().max(1.0),
-                        channel * 31 + octave as u32,
+                        channel,
+                        octave as u32,
                     );
                     sum += if fractal { n } else { n.abs() * 2.0 } * weight;
                     scale *= 2.0;
@@ -568,8 +679,8 @@ fn perlin_noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
                 let v = value(0);
                 0xFF00_0000 | v << 16 | v << 8 | v
             } else {
-                let part = |bit: i32, n: u32| if channels & bit != 0 { value(n) } else { 0 };
                 let a = if channels & 8 != 0 { value(3) } else { 255 };
+                let mut part = |bit: i32, n: u32| if channels & bit != 0 { value(n) } else { 0 };
                 a << 24 | part(1, 0) << 16 | part(2, 1) << 8 | part(4, 2)
             };
             target.set(x, y, premultiply(color));
@@ -918,4 +1029,45 @@ fn set_data(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     node.kind = Kind::Bitmap;
     node.picture = picture;
     crate::events::set(vm, this, "\0data", arg(args, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture() -> Pixmap {
+        let mut picture = Pixmap::new(40, 30).unwrap();
+        for (n, pixel) in picture.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let n = (n as u32).wrapping_mul(0x9E37_79B1);
+            *pixel = premultiply(if n % 3 == 0 { n | 0xFF00_0000 } else { n });
+        }
+        picture
+    }
+
+    #[test]
+    fn unrotated_pictures_match_the_general_way() {
+        let picture = picture();
+        let mut mask = Mask::new(64, 48).unwrap();
+        mask.data_mut().iter_mut().enumerate().for_each(|(n, value)| *value = (n * 5) as u8);
+        // None of these look exactly at the border between two pixels, where both
+        // neighbours are right.
+        for place in [(1.0, 1.0, 7.3, -4.6), (1.0, 1.0, -9.0, 30.0), (2.5, 1.7, -8.2, 3.1), (-1.0, 0.4, 50.2, 1.45)]
+        {
+            for (smooth, mask, opacity) in [(false, None, 1.0), (false, Some(&mask), 0.5), (true, None, 1.0)] {
+                let place = Transform::from_row(place.0, 0.0, 0.0, place.1, place.2, place.3);
+                let mut ours = Pixmap::new(64, 48).unwrap();
+                ours.fill(tiny_skia::Color::from_rgba8(10, 90, 200, 255));
+                let mut theirs = ours.clone();
+                let mut color = ColorTransform::default();
+                color.multiply[3] = opacity;
+                assert!(blit(&picture, &mut ours, place, smooth, color, mask));
+                let quality =
+                    if smooth { tiny_skia::FilterQuality::Bilinear } else { tiny_skia::FilterQuality::Nearest };
+                let paint = PixmapPaint { opacity, quality, ..PixmapPaint::default() };
+                theirs.draw_pixmap(0, 0, picture.as_ref(), &paint, place, mask);
+                let far = ours.data().iter().zip(theirs.data()).filter(|(a, b)| a.abs_diff(**b) > 4);
+                assert_eq!(far.count(), 0, "{place:?} {smooth} {opacity}");
+            }
+        }
+    }
 }

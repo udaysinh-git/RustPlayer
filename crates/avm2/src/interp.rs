@@ -51,6 +51,10 @@ struct Found {
     place: Place,
 }
 
+/// Our own instruction for reading a property of a local variable, the most
+/// common pair there is. Takes the place of the first one of the pair.
+const LOCAL_PROPERTY: u8 = 0xFA;
+
 /// Longest list of a function's own scopes to remember.
 const MAX_LOCAL: usize = 4;
 
@@ -105,7 +109,8 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
                 break;
             }
             at.insert(offset, ops.len() as u32);
-            let code = r.u8().map_err(bad)?;
+            // Our own code means nothing in a file.
+            let code = Some(r.u8().map_err(bad)?).filter(|c| *c != LOCAL_PROPERTY).unwrap_or(0xFF);
             let mut op = Op { code, a: 0, b: 0, site: NONE };
             match code {
                 0x0C..=0x1A => {
@@ -159,6 +164,10 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
             if first.max(second) >= body.locals.max(1) {
                 return Err("a script uses a local variable that does not exist".into());
             }
+            // Labels and notes for debuggers do nothing.
+            if matches!(code, 0x01 | 0x02 | 0x09 | 0xEF..=0xF3) {
+                continue;
+            }
             ops.push(op);
             offsets.push(offset);
             if matches!(code, 0x03 | 0x10 | 0x1B | 0x47 | 0x48) {
@@ -182,6 +191,17 @@ fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
     }
     for target in switches.iter_mut().flatten() {
         *target = find(*target);
+    }
+    for at in 1..ops.len() {
+        let local = match ops[at - 1].code {
+            0x62 => ops[at - 1].a,
+            code @ 0xD0..=0xD3 => code as u32 - 0xD0,
+            _ => continue,
+        };
+        // The second one stays, in case something jumps to it.
+        if ops[at].code == 0x66 && ops[at].site != NONE {
+            ops[at - 1] = Op { code: LOCAL_PROPERTY, a: local, b: 0, site: ops[at].site };
+        }
     }
     let exceptions: Vec<Exception> = body
         .exceptions
@@ -219,6 +239,24 @@ impl Frame<'_> {
     fn pop_many(&mut self, count: u32) -> Vec<Value> {
         let from = self.stack.len().saturating_sub(count as usize);
         self.stack.split_off(from)
+    }
+
+    /// Does arithmetic on the top two values if both are numbers.
+    fn calculate(&mut self, code: u8) -> bool {
+        let [.., first, second] = &mut self.stack[..] else { return false };
+        if !first.is_number() || !second.is_number() {
+            return false;
+        }
+        let (a, b) = (plain_number(first), plain_number(second));
+        *first = Value::Number(match code {
+            0xA0 => a + b,
+            0xA1 => a - b,
+            0xA2 => a * b,
+            0xA3 => a / b,
+            _ => a % b,
+        });
+        self.stack.pop();
+        true
     }
 
     fn global(&self) -> Value {
@@ -656,7 +694,16 @@ impl Vm {
                         return Err(self.type_error(1123, &message));
                     }
                 }
-                0x01 | 0x02 | 0x09 | 0xEF..=0xF3 => {}
+                LOCAL_PROPERTY => {
+                    f.pc += 1;
+                    let Some(site) = site else { continue };
+                    let target = &f.locals[op.a as usize];
+                    let value = match self.known_slot(target, &site.name) {
+                        Some(value) => value.clone(),
+                        None => self.get_property(target, &site.name)?,
+                    };
+                    f.push(value);
+                }
                 0x03 => return Err(Throw::Value(f.pop())),
                 0x04 => {
                     let name = self.name(f, op.a)?;
@@ -1123,6 +1170,12 @@ impl Vm {
                 }
                 0x66 => {
                     if let Some(site) = site {
+                        if let Some(top) = f.stack.last_mut()
+                            && let Some(value) = self.known_slot(top, &site.name)
+                        {
+                            *top = value.clone();
+                            continue;
+                        }
                         let target = f.pop();
                         let value = self.get_property(&target, &site.name)?;
                         f.push(value);
@@ -1351,12 +1404,10 @@ impl Vm {
                     let value = self.to_i32(&value)?;
                     f.push(!value);
                 }
+                0xA0..=0xA4 if f.calculate(op.code) => {}
                 0xA0 => {
                     let (b, a) = (f.pop(), f.pop());
-                    let result = match (&a, &b) {
-                        (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
-                        _ => self.add_values(&a, &b)?,
-                    };
+                    let result = self.add_values(&a, &b)?;
                     f.push(result);
                 }
                 0xA1..=0xA4 => {
