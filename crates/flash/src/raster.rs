@@ -332,23 +332,45 @@ fn blend_row(out: &mut [Rgba], colors: &[Rgba]) {
     }
 }
 
-/// Covers a row of pixels with the colours that `next` gives.
+/// Covers a row of pixels with the colours that `make` gives, a few at a time.
 #[inline(always)]
-fn put_row(out: &mut [Rgba], cover: u32, mask: Option<&[u8]>, mut next: impl FnMut() -> Wide) {
+fn put_row(out: &mut [Rgba], cover: u32, mask: Option<&[u8]>, mut make: impl FnMut(&mut [Rgba])) {
     let mut colors = [[0; 4]; BATCH];
     for (index, out) in out.chunks_mut(BATCH).enumerate() {
         let colors = &mut colors[..out.len()];
+        make(colors);
         match mask {
-            None if cover == 255 => colors.iter_mut().for_each(|color| *color = next().pixel()),
-            None => colors.iter_mut().for_each(|color| *color = next().share(cover).pixel()),
+            None if cover == 255 => {}
+            None => {
+                let cover = cover as u16;
+                for channel in colors.as_flattened_mut() {
+                    let n = *channel as u16 * cover + 128;
+                    *channel = ((n + (n >> 8)) >> 8) as u8;
+                }
+            }
             Some(mask) => {
                 for (color, mask) in colors.iter_mut().zip(&mask[index * BATCH..]) {
-                    *color = next().share((cover * *mask as u32 + 127) / 255).pixel();
+                    *color = Wide::new(*color).share((cover * *mask as u32 + 127) / 255).pixel();
                 }
             }
         }
         blend_row(out, colors);
     }
+}
+
+/// Four pixels between others: for each, mixes the two above and the two below
+/// by `across`, and the results by `down`, both of 256.
+#[inline(always)]
+fn between(around: &[[Rgba; 4]; 4], across: [u16; 4], down: [u16; 4]) -> [Rgba; 4] {
+    let wide = |corner: &[Rgba; 4]| -> [u16; 16] { std::array::from_fn(|i| corner[i / 4][i % 4] as u16) };
+    let mix = |a: [u16; 16], b: [u16; 16], part: [u16; 4]| -> [u16; 16] {
+        let part: [u16; 16] = std::array::from_fn(|i| part[i / 4]);
+        std::array::from_fn(|i| (a[i] * (256 - part[i]) + b[i] * part[i] + 128) >> 8)
+    };
+    let above = mix(wide(&around[0]), wide(&around[1]), across);
+    let below = mix(wide(&around[2]), wide(&around[3]), across);
+    let mixed = mix(above, below, down);
+    std::array::from_fn(|i| std::array::from_fn(|n| mixed[i * 4 + n] as u8))
 }
 
 impl Source<'_> {
@@ -364,7 +386,7 @@ impl Source<'_> {
         match self {
             Source::Solid(color) => {
                 if mask.is_some() {
-                    return put_row(out, cover, mask, || Wide::new(*color));
+                    return put_row(out, cover, mask, |colors| colors.fill(*color));
                 }
                 let color = Wide::new(*color).share(cover);
                 match color.alpha() {
@@ -396,23 +418,41 @@ impl Source<'_> {
                     let middle = shade(at + step * (out.len() / 2) as i64);
                     return Source::Solid(middle).paint(out, (0.0, 0.0), cover, mask);
                 }
-                put_row(out, cover, mask, || {
-                    let color = shade(at);
-                    at = at.wrapping_add(step);
-                    Wide::new(color)
+                put_row(out, cover, mask, |colors| {
+                    for color in colors {
+                        *color = shade(at);
+                        at = at.wrapping_add(step);
+                    }
                 });
             }
             Source::Radial { shades, beyond, place, focus } => {
                 let (x, y) = start(place);
                 let (mut x, mut y) = (x as f32 - focus, y as f32);
-                put_row(out, cover, mask, || {
-                    // How far this is on the way from the focus to the circle.
-                    let square = x * x + y * y;
-                    let away = (square - focus * focus * y * y).max(0.0).sqrt() - focus * x;
-                    let color = shade(shades, *beyond, if away > 0.0 { square / away } else { 0.0 });
-                    x += place.sx;
-                    y += place.ky;
-                    color
+                let last = SHADES as f32 - 1.0;
+                put_row(out, cover, mask, |colors| {
+                    // How far each is on the way from the focus to the circle.
+                    let spots: [(f32, f32); BATCH] =
+                        std::array::from_fn(|i| (x + i as f32 * place.sx, y + i as f32 * place.ky));
+                    let ways: [f32; BATCH] = if *focus == 0.0 {
+                        spots.map(|(x, y)| (x * x + y * y).sqrt())
+                    } else {
+                        spots.map(|(x, y)| {
+                            let square = x * x + y * y;
+                            let away = (square - focus * focus * y * y).max(0.0).sqrt() - focus * x;
+                            if away > 0.0 { square / away } else { 0.0 }
+                        })
+                    };
+                    let ways = match beyond {
+                        Beyond::Stay => ways,
+                        Beyond::Repeat => ways.map(|way| way.rem_euclid(1.0)),
+                        Beyond::Mirror => ways.map(|way| 1.0 - (way.rem_euclid(2.0) - 1.0).abs()),
+                    };
+                    let indexes = ways.map(|way| (way * last + 0.5).clamp(0.0, last) as i32);
+                    for (color, index) in colors.iter_mut().zip(indexes) {
+                        *color = shades[index as usize];
+                    }
+                    x += BATCH as f32 * place.sx;
+                    y += BATCH as f32 * place.ky;
                 });
             }
             Source::Picture { picture, place, repeat, smooth, opacity } => {
@@ -435,56 +475,50 @@ impl Source<'_> {
                 let step = (fixed(place.sx as f64), fixed(place.ky as f64));
                 let cover = (cover * opacity + 127) / 255;
                 if !smooth {
-                    return put_row(out, cover, mask, || {
-                        let color = pixels[wrap(y >> 16, size.1) * wide + wrap(x >> 16, size.0)];
-                        x += step.0;
-                        y += step.1;
-                        Wide::new(color)
+                    return put_row(out, cover, mask, |colors| {
+                        for color in colors {
+                            *color = pixels[wrap(y >> 16, size.1) * wide + wrap(x >> 16, size.0)];
+                            x += step.0;
+                            y += step.1;
+                        }
                     });
                 }
                 x -= 32768;
                 y -= 32768;
-                if step.1 == 0 {
-                    // Not turned, so all of this row comes from the same two.
-                    let row = |n: i64| &pixels[wrap(n, size.1) * wide..][..wide];
-                    let (above, below) = (row(y >> 16), row((y >> 16) + 1));
-                    let down = (y >> 8 & 255) as u32;
-                    return put_row(out, cover, mask, || {
-                        let across = (x >> 8 & 255) as u32;
-                        let (left, right) = (wrap(x >> 16, size.0), wrap((x >> 16) + 1, size.0));
-                        x += step.0;
-                        let top = Wide::new(above[left]).mix(Wide::new(above[right]), across);
-                        top.mix(Wide::new(below[left]).mix(Wide::new(below[right]), across), down)
-                    });
-                }
-                put_row(out, cover, mask, || {
-                    let (column, row) = (x >> 16, y >> 16);
-                    let (across, down) = ((x >> 8 & 255) as u32, (y >> 8 & 255) as u32);
-                    let (left, right) = (wrap(column, size.0), wrap(column + 1, size.0));
-                    let (top, bottom) = (wrap(row, size.1) * wide, wrap(row + 1, size.1) * wide);
-                    x += step.0;
-                    y += step.1;
-                    let pixel = |at: usize| Wide::new(pixels[at]);
-                    let above = pixel(top + left).mix(pixel(top + right), across);
-                    above.mix(pixel(bottom + left).mix(pixel(bottom + right), across), down)
+                put_row(out, cover, mask, |colors| {
+                    for colors in colors.chunks_mut(4) {
+                        let mut around = [[[0; 4]; 4]; 4];
+                        let (mut across, mut down) = ([0; 4], [0; 4]);
+                        for ((i, across), down) in across.iter_mut().enumerate().zip(&mut down).take(colors.len()) {
+                            let (column, row) = (x >> 16, y >> 16);
+                            *across = (x >> 8 & 255) as u16;
+                            *down = (y >> 8 & 255) as u16;
+                            x += step.0;
+                            y += step.1;
+                            let inside = (0..size.0 - 1).contains(&column) && (0..size.1 - 1).contains(&row);
+                            let (above, below) = if inside {
+                                let at = row as usize * wide + column as usize;
+                                ([pixels[at], pixels[at + 1]], [pixels[at + wide], pixels[at + wide + 1]])
+                            } else {
+                                let (left, right) = (wrap(column, size.0), wrap(column + 1, size.0));
+                                let (top, bottom) = (wrap(row, size.1) * wide, wrap(row + 1, size.1) * wide);
+                                (
+                                    [pixels[top + left], pixels[top + right]],
+                                    [pixels[bottom + left], pixels[bottom + right]],
+                                )
+                            };
+                            around[0][i] = above[0];
+                            around[1][i] = above[1];
+                            around[2][i] = below[0];
+                            around[3][i] = below[1];
+                        }
+                        let made = between(&around, across, down);
+                        colors.copy_from_slice(&made[..colors.len()]);
+                    }
                 });
             }
         }
     }
-}
-
-#[inline(always)]
-fn shade(shades: &[Rgba], beyond: Beyond, at: f32) -> Wide {
-    let at = match beyond {
-        Beyond::Stay => at,
-        Beyond::Repeat => at.rem_euclid(1.0),
-        Beyond::Mirror => {
-            let at = at.rem_euclid(2.0);
-            if at > 1.0 { 2.0 - at } else { at }
-        }
-    };
-    let last = shades.len() - 1;
-    Wide::new(shades[((at * last as f32 + 0.5).max(0.0) as usize).min(last)])
 }
 
 #[cfg(test)]
