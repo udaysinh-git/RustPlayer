@@ -1067,7 +1067,7 @@ mod tests {
     use super::*;
 
     fn fails(text: &str, message: &str) {
-        let fault = parse(text).err().expect(text);
+        let fault = parse(text).expect_err(text);
         assert!(fault.message.contains(message), "{text}: {}", fault.message);
     }
 
