@@ -5,6 +5,7 @@ set -euo pipefail
 new=$(realpath "$1")
 work=$(mktemp -d)
 python3 -I "$(dirname "$0")/speed.py" "$work"
+"$new" build "$(dirname "$0")/speed/Physics.as" "$work/physics.swf"
 players=("$new")
 run=$(gh run list -b main -w CI -s success -L 1 --json databaseId -q '.[0].databaseId') || run=
 if [ -n "$run" ] && timeout 60 gh run download "$run" -n rustplayer-Linux -D "$work/main"; then
@@ -28,7 +29,7 @@ best() {
   echo "### Speed in milliseconds"
   echo '| File | This build | main |'
   echo '| --- | --- | --- |'
-  for name in properties calls classes picture scaled; do
+  for name in properties calls classes physics picture scaled; do
     row="| $name"
     for player in "${players[@]}"; do
       case $name in

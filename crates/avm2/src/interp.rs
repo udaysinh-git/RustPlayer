@@ -1,32 +1,16 @@
 //! Decodes and runs bytecode.
 
-use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::abc::{Exception, Reader, Trait, TraitKind};
+use crate::abc::Exception;
 use crate::builtins::xml;
-use crate::value::{HashMap, Key, Obj, Str, Value, wrap_i32};
+use crate::lower::{Decoded, Known, NOWHERE, Op, Raw, Reg, Site, decode};
+use crate::value::{Key, Obj, Str, Value, wrap_i32};
 use crate::vm::{
     Code, Func, Kind, NONE, Native, PUBLIC, Prop, PropName, Res, Scope, Throw, Unit, Vm, pool,
 };
-
-pub struct Decoded {
-    ops: Vec<Op>,
-    /// Byte position of each instruction, for exception ranges.
-    offsets: Vec<u32>,
-    switches: Vec<Vec<u32>>,
-    /// Exceptions with `target` as an instruction number.
-    exceptions: Vec<Exception>,
-    catch_traits: Vec<Vec<Trait>>,
-    sites: Vec<Site>,
-    locals: usize,
-    traits: Vec<Trait>,
-    /// Name of the source file, if the script says so.
-    file: u32,
-    /// Where each line of source starts, in order of position.
-    lines: Vec<(u32, u32)>,
-}
 
 impl Decoded {
     fn line(&self, offset: u32) -> Option<u32> {
@@ -35,24 +19,8 @@ impl Decoded {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Op {
-    code: u8,
-    a: u32,
-    b: u32,
-    /// Its place in `sites`, or `NONE`.
-    site: u32,
-}
-
-/// An instruction that looks up a name. Each one remembers what it found, as
-/// the same code mostly deals with the same kinds of objects.
-struct Site {
-    name: PropName,
-    found: RefCell<Option<Found>>,
-}
-
 /// Where a scope chain had a name.
-struct Found {
+pub struct Found {
     /// Nothing was added to any table since.
     tables: u32,
     saved: Rc<Vec<Scope>>,
@@ -61,10 +29,6 @@ struct Found {
     count: usize,
     place: Place,
 }
-
-/// Our own instruction for reading a property of a local variable, the most
-/// common pair there is. Takes the place of the first one of the pair.
-const LOCAL_PROPERTY: u8 = 0xFA;
 
 /// Longest list of a function's own scopes to remember.
 const MAX_LOCAL: usize = 4;
@@ -80,203 +44,56 @@ struct Frame<'a> {
     unit: &'a Rc<Unit>,
     func: &'a Func,
     method: u32,
-    locals: Vec<Value>,
-    stack: Vec<Value>,
+    /// The variables, then the stack.
+    regs: Vec<Value>,
+    /// Where the stack ends, while `Vm::plain` runs.
+    sp: usize,
     scopes: Vec<Scope>,
     pc: usize,
     /// Default XML namespace to go back to, if this function changed it.
     outer_space: Option<Str>,
 }
 
-/// Follows the code from its entry points, so junk bytes that never run are
-/// ignored.
-fn decode(unit: &Unit, method: u32) -> Result<Decoded, String> {
-    let body = unit.abc.bodies.get(&method).ok_or("a script function has no code")?;
-    let bad = |e: rp_core::Error| e.0;
-    let length = body.code.len();
-    let mut at: HashMap<u32, u32> = HashMap::default();
-    let (mut ops, mut offsets, mut switches) = (Vec::new(), Vec::new(), Vec::new());
-    let mut work: Vec<u32> = body.exceptions.iter().map(|e| e.target).collect();
-    // Taken from the end, so the start of the function becomes instruction 0.
-    work.push(0);
-    let mut jumps = Vec::new();
-    let (mut file, mut lines) = (0, Vec::new());
-    while let Some(start) = work.pop() {
-        let mut r = Reader { data: &body.code, pos: start as usize };
-        if at.contains_key(&start) {
-            continue;
-        }
-        loop {
-            let offset = r.pos as u32;
-            if let Some(&target) = at.get(&offset) {
-                ops.push(Op { code: 0x10, a: target, b: 0, site: NONE });
-                offsets.push(offset);
-                break;
-            }
-            if r.pos >= length {
-                // Running off the end returns nothing.
-                at.insert(offset, ops.len() as u32);
-                ops.push(Op { code: 0x47, a: 0, b: 0, site: NONE });
-                offsets.push(offset);
-                break;
-            }
-            at.insert(offset, ops.len() as u32);
-            // Our own code means nothing in a file.
-            let code = Some(r.u8().map_err(bad)?).filter(|c| *c != LOCAL_PROPERTY).unwrap_or(0xFF);
-            let mut op = Op { code, a: 0, b: 0, site: NONE };
-            match code {
-                0x0C..=0x1A => {
-                    let by = r.s24().map_err(bad)?;
-                    op.a = (r.pos as i64 + by as i64).clamp(0, length as i64) as u32;
-                    jumps.push(ops.len());
-                    work.push(op.a);
-                }
-                0x1B => {
-                    let mut targets = Vec::new();
-                    let mut add = |by: i32| {
-                        let target = (offset as i64 + by as i64).clamp(0, length as i64) as u32;
-                        targets.push(target);
-                        work.push(target);
-                    };
-                    add(r.s24().map_err(bad)?);
-                    let count = r.u30().map_err(bad)?;
-                    for _ in 0..=count {
-                        add(r.s24().map_err(bad)?);
-                    }
-                    op.a = switches.len() as u32;
-                    switches.push(targets);
-                }
-                0x24 => op.a = r.u8().map_err(bad)? as i8 as i32 as u32,
-                0x25 => op.a = r.u30().map_err(bad)? as i16 as i32 as u32,
-                0x65 => op.a = r.u8().map_err(bad)? as u32,
-                0x04 | 0x05 | 0x06 | 0x08 | 0x2C..=0x2F | 0x31 | 0x40..=0x42 | 0x49 | 0x53
-                | 0x55 | 0x56 | 0x58..=0x5A | 0x5D..=0x63 | 0x66..=0x68 | 0x6A | 0x6C..=0x6F
-                | 0x80 | 0x86 | 0x92 | 0x94 | 0xB2 | 0xC2 | 0xC3 | 0xF0 | 0xF1 | 0xF2 => {
-                    op.a = r.u30().map_err(bad)?;
-                }
-                0x32 | 0x43..=0x46 | 0x4A..=0x4F => {
-                    op.a = r.u30().map_err(bad)?;
-                    op.b = r.u30().map_err(bad)?;
-                }
-                0xEF => {
-                    r.u8().map_err(bad)?;
-                    r.u30().map_err(bad)?;
-                    r.u8().map_err(bad)?;
-                    r.u30().map_err(bad)?;
-                }
-                _ => {}
-            }
-            let (first, second) = match code {
-                0x08 | 0x62 | 0x63 | 0x92 | 0x94 | 0xC2 | 0xC3 => (op.a, 0),
-                0x32 => (op.a, op.b),
-                0xD0..=0xD3 => (code as u32 - 0xD0, 0),
-                0xD4..=0xD7 => (code as u32 - 0xD4, 0),
-                _ => (0, 0),
-            };
-            if first.max(second) >= body.locals.max(1) {
-                return Err("a script uses a local variable that does not exist".into());
-            }
-            match code {
-                0xF0 => lines.push((offset, op.a)),
-                0xF1 => file = op.a,
-                _ => {}
-            }
-            // Labels and notes for debuggers do nothing.
-            if matches!(code, 0x01 | 0x02 | 0x09 | 0xEF..=0xF3) {
-                continue;
-            }
-            ops.push(op);
-            offsets.push(offset);
-            if matches!(code, 0x03 | 0x10 | 0x1B | 0x47 | 0x48) {
-                break;
-            }
-        }
-    }
-    let mut sites = Vec::new();
-    for op in &mut ops {
-        let looks_up =
-            matches!(op.code, 0x46 | 0x4A | 0x4C | 0x4F | 0x5D | 0x5E | 0x60 | 0x61 | 0x66 | 0x68);
-        let name = unit.names.get(op.a as usize).filter(|_| looks_up);
-        if let Some(name) = name.and_then(|n| n.fixed.clone()) {
-            op.site = sites.len() as u32;
-            sites.push(Site { name, found: RefCell::new(None) });
-        }
-    }
-    lines.sort_unstable();
-    let find = |offset: u32| at.get(&offset).copied().unwrap_or(0);
-    for jump in jumps {
-        ops[jump].a = find(ops[jump].a);
-    }
-    for target in switches.iter_mut().flatten() {
-        *target = find(*target);
-    }
-    for at in 1..ops.len() {
-        let local = match ops[at - 1].code {
-            0x62 => ops[at - 1].a,
-            code @ 0xD0..=0xD3 => code as u32 - 0xD0,
-            _ => continue,
-        };
-        // The second one stays, in case something jumps to it.
-        if ops[at].code == 0x66 && ops[at].site != NONE {
-            ops[at - 1] = Op { code: LOCAL_PROPERTY, a: local, b: 0, site: ops[at].site };
-        }
-    }
-    let exceptions: Vec<Exception> = body
-        .exceptions
-        .iter()
-        .map(|e| Exception { target: find(e.target), ..e.clone() })
-        .collect();
-    let catch_traits = exceptions
-        .iter()
-        .map(|e| {
-            let kind = TraitKind::Slot { id: 1, type_name: e.type_name, value: None, constant: false };
-            vec![Trait { name: e.variable, kind, is_override: false }]
-        })
-        .collect();
-    Ok(Decoded {
-        ops,
-        offsets,
-        switches,
-        exceptions,
-        catch_traits,
-        sites,
-        locals: body.locals as usize,
-        traits: body.traits.clone(),
-        file,
-        lines,
-    })
-}
-
 impl Frame<'_> {
+    #[inline(always)]
+    fn at(&self, reg: Reg) -> &Value {
+        &self.regs[reg as usize]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, reg: Reg, value: Value) {
+        self.regs[reg as usize] = value;
+    }
+
+    /// Like `set`, for results that may not be wanted.
+    fn put(&mut self, reg: Reg, value: Value) {
+        if reg != NOWHERE {
+            self.set(reg, value);
+        }
+    }
+
+    fn list(&self, from: Reg, count: u16) -> &[Value] {
+        &self.regs[from as usize..from as usize + count as usize]
+    }
+
     fn pop(&mut self) -> Value {
-        self.stack.pop().unwrap_or_default()
+        self.sp -= 1;
+        std::mem::take(&mut self.regs[self.sp])
     }
 
     fn push(&mut self, value: impl Into<Value>) {
-        self.stack.push(value.into());
+        self.regs[self.sp] = value.into();
+        self.sp += 1;
+    }
+
+    fn top(&self) -> Value {
+        self.regs[self.sp - 1].clone()
     }
 
     fn pop_many(&mut self, count: u32) -> Vec<Value> {
-        let from = self.stack.len().saturating_sub(count as usize);
-        self.stack.split_off(from)
-    }
-
-    /// Does arithmetic on the top two values if both are numbers.
-    fn calculate(&mut self, code: u8) -> bool {
-        let [.., first, second] = &mut self.stack[..] else { return false };
-        if !first.is_number() || !second.is_number() {
-            return false;
-        }
-        let (a, b) = (plain_number(first), plain_number(second));
-        *first = Value::Number(match code {
-            0xA0 => a + b,
-            0xA1 => a - b,
-            0xA2 => a * b,
-            0xA3 => a / b,
-            _ => a % b,
-        });
-        self.stack.pop();
-        true
+        let end = self.sp;
+        self.sp -= count as usize;
+        self.regs[self.sp..end].iter_mut().map(std::mem::take).collect()
     }
 
     fn global(&self) -> Value {
@@ -303,14 +120,14 @@ impl Vm {
             }
         };
         let info = pool(&unit.abc.methods, method)?;
-        let mut locals = self.spare_values.pop().unwrap_or_default();
+        let mut regs = self.spare_values.pop().unwrap_or_default();
         let this = match this {
             Value::Undefined | Value::Null => {
                 func.scope.first().map(|s| s.value.clone()).unwrap_or(Value::Null)
             }
             _ => this.clone(),
         };
-        locals.push(this);
+        regs.push(this);
 
         let count = info.params.len();
         let required = count.saturating_sub(info.optional.len());
@@ -340,27 +157,27 @@ impl Vm {
                 }
                 None => Value::Undefined,
             };
-            locals.push(if *type_name == 0 { value } else { self.coerce(value, unit, *type_name)? });
+            regs.push(if *type_name == 0 { value } else { self.coerce(value, unit, *type_name)? });
         }
         if info.needs_rest() {
             let rest = args.get(count..).unwrap_or_default().to_vec();
-            locals.push(self.new_array(rest));
+            regs.push(self.new_array(rest));
         } else if info.needs_arguments() {
             let arguments = self.new_array(args.to_vec());
             if let Value::Object(o) = &arguments {
                 let callee = self.new_function(func.clone(), None);
                 self.get_mut(*o).table_mut().set_hidden(Key::Str(Str::new("callee")), callee);
             }
-            locals.push(arguments);
+            regs.push(arguments);
         }
-        locals.resize(code.locals.max(locals.len()), Value::Undefined);
+        regs.resize(code.size, Value::Undefined);
 
         let mut frame = Frame {
             unit,
             func,
             method,
-            locals,
-            stack: self.spare_values.pop().unwrap_or_default(),
+            regs,
+            sp: 0,
             scopes: self.spare_scopes.pop().unwrap_or_default(),
             pc: 0,
             outer_space: None,
@@ -394,9 +211,8 @@ impl Vm {
                     };
                     self.trace.clear();
                     frame.pc = target as usize;
-                    frame.stack.clear();
                     frame.scopes.clear();
-                    frame.stack.push(error);
+                    frame.regs[code.locals] = error;
                 }
                 Err(fatal) => break Err(fatal),
             }
@@ -406,11 +222,10 @@ impl Vm {
         }
         // Keep the memory for the next call.
         if self.spare_scopes.len() < 64 {
-            let Frame { mut locals, mut stack, mut scopes, .. } = frame;
-            locals.clear();
-            stack.clear();
+            let Frame { mut regs, mut scopes, .. } = frame;
+            regs.clear();
             scopes.clear();
-            self.spare_values.extend([locals, stack]);
+            self.spare_values.push(regs);
             self.spare_scopes.push(scopes);
         }
         result
@@ -494,14 +309,13 @@ impl Vm {
     }
 
     /// Dictionaries use objects themselves as keys instead of their text.
-    fn dictionary_key(&self, frame: &Frame, index: u32, depth: usize) -> Option<Key> {
+    fn dictionary_key(&self, frame: &Frame, index: u32) -> Option<Key> {
         let name = frame.unit.names.get(index as usize)?;
         if name.name.is_some() || name.ns.is_none() {
             return None;
         }
-        let length = frame.stack.len();
-        let key = frame.stack.get(length.checked_sub(1 + depth)?)?.object()?;
-        let target = frame.stack.get(length.checked_sub(2 + depth)?)?.object()?;
+        let key = frame.regs[frame.sp - 1].object()?;
+        let target = frame.regs[frame.sp - 2].object()?;
         let is_dictionary = matches!(self.get(target).native, Native::Dictionary);
         (is_dictionary && !matches!(self.get(key).native, Native::QName(..)))
             .then_some(Key::Object(key))
@@ -530,7 +344,7 @@ impl Vm {
             && found.tables == self.next_table
             && found.count == frame.scopes.len()
             && Rc::ptr_eq(&found.saved, &frame.func.scope)
-            && self.tables_of(&frame.scopes) == Some(found.local)
+            && self.same_tables(&frame.scopes, &found.local)
         {
             return Ok(Some(match found.place {
                 Place::Saved(index) => found.saved[index].value.clone(),
@@ -556,13 +370,19 @@ impl Vm {
         Ok(Some(value))
     }
 
+    fn same_tables(&self, scopes: &[Scope], tables: &[u32; MAX_LOCAL]) -> bool {
+        scopes.iter().zip(tables).all(|(scope, table)| {
+            !scope.with && scope.value.object().is_some_and(|o| self.get(o).kind() == *table)
+        })
+    }
+
     /// Identifies the kinds of objects in a list of scopes, unless it has
     /// something unusual in it.
     fn tables_of(&self, scopes: &[Scope]) -> Option<[u32; MAX_LOCAL]> {
         let mut tables = [0; MAX_LOCAL];
         for (index, scope) in scopes.iter().enumerate() {
             let object = scope.value.object().filter(|_| !scope.with)?;
-            *tables.get_mut(index)? = self.get(object).vt.id;
+            *tables.get_mut(index)? = self.get(object).kind();
         }
         Some(tables)
     }
@@ -606,21 +426,6 @@ impl Vm {
         self.error("ReferenceError", 1065, &message)
     }
 
-    /// Moves arguments off the stack, into memory that is used again.
-    fn take_args(&mut self, frame: &mut Frame, count: u32) -> Vec<Value> {
-        let mut args = self.spare_values.pop().unwrap_or_default();
-        let from = frame.stack.len().saturating_sub(count as usize);
-        args.extend(frame.stack.drain(from..));
-        args
-    }
-
-    fn give_back(&mut self, mut args: Vec<Value>) {
-        if self.spare_values.len() < 256 {
-            args.clear();
-            self.spare_values.push(args);
-        }
-    }
-
     fn super_property(&mut self, frame: &Frame, this: &Value, name: &PropName) -> Res<Option<(Rc<crate::vm::VTable>, Prop)>> {
         if this.is_nothing() {
             return Err(self.type_error(
@@ -644,7 +449,7 @@ impl Vm {
         self.error("ReferenceError", 1069, &message)
     }
 
-    fn call_super(&mut self, frame: &mut Frame, op: Op) -> Res<Value> {
+    fn call_super(&mut self, frame: &mut Frame, op: Raw) -> Res<Value> {
         let args = frame.pop_many(op.b);
         let name = self.name(frame, op.a)?;
         let this = frame.pop();
@@ -671,40 +476,33 @@ impl Vm {
         Ok(())
     }
 
-    fn compare(&mut self, frame: &mut Frame, code: u8) -> Res<bool> {
-        let b = frame.pop();
-        let a = frame.pop();
-        if a.is_number() && b.is_number() {
-            let (a, b) = (plain_number(&a), plain_number(&b));
-            let (result, negated) = match code {
-                0x13 | 0x19 | 0xAB | 0xAC => (a == b, false),
-                0x14 | 0x1A => (a == b, true),
-                0x15 | 0xAD => (a < b, false),
-                0x0C => (a < b, true),
-                0x17 | 0xAF => (a > b, false),
-                0x0E => (a > b, true),
-                0x16 | 0xAE => (a <= b, false),
-                0x0D => (a <= b, true),
-                0x18 | 0xB0 => (a >= b, false),
-                _ => (a >= b, true),
-            };
-            return Ok(result != negated);
+    #[inline]
+    fn compare(&mut self, a: &Value, b: &Value, code: u8) -> Res<bool> {
+        match (a, b) {
+            (Value::Number(a), Value::Number(b)) => Ok(compare_numbers(*a, *b, code)),
+            (a, b) if a.is_number() && b.is_number() => {
+                Ok(compare_numbers(plain_number(a), plain_number(b), code))
+            }
+            _ => self.compare_others(a, b, code),
         }
+    }
+
+    fn compare_others(&mut self, a: &Value, b: &Value, code: u8) -> Res<bool> {
         // Comparisons with NaN are neither true nor false, so the negated
         // jumps are different from the opposite comparison.
         Ok(match code {
-            0x13 | 0xAB => self.equals(&a, &b)?,
-            0x14 => !self.equals(&a, &b)?,
-            0x19 | 0xAC => self.strict_equals(&a, &b),
-            0x1A => !self.strict_equals(&a, &b),
-            0x15 | 0xAD => self.less(&a, &b, true)? == Some(true),
-            0x0C => self.less(&a, &b, true)? != Some(true),
-            0x17 | 0xAF => self.less(&b, &a, false)? == Some(true),
-            0x0E => self.less(&b, &a, false)? != Some(true),
-            0x16 | 0xAE => self.less(&b, &a, false)? == Some(false),
-            0x0D => self.less(&b, &a, false)? != Some(false),
-            0x18 | 0xB0 => self.less(&a, &b, true)? == Some(false),
-            _ => self.less(&a, &b, true)? != Some(false),
+            0x13 | 0xAB => self.equals(a, b)?,
+            0x14 => !self.equals(a, b)?,
+            0x19 | 0xAC => self.strict_equals(a, b),
+            0x1A => !self.strict_equals(a, b),
+            0x15 | 0xAD => self.less(a, b, true)? == Some(true),
+            0x0C => self.less(a, b, true)? != Some(true),
+            0x17 | 0xAF => self.less(b, a, false)? == Some(true),
+            0x0E => self.less(b, a, false)? != Some(true),
+            0x16 | 0xAE => self.less(b, a, false)? == Some(false),
+            0x0D => self.less(b, a, false)? != Some(false),
+            0x18 | 0xB0 => self.less(a, b, true)? == Some(false),
+            _ => self.less(a, b, true)? != Some(false),
         })
     }
 
@@ -728,769 +526,783 @@ impl Vm {
         loop {
             let op = code.ops[f.pc];
             f.pc += 1;
-            let site = code.sites.get(op.site as usize);
-            match op.code {
-                0x78 => {
-                    let value = f.stack.last().cloned().unwrap_or_default();
-                    if !xml::is_xml(self, &value) {
-                        let what = self.describe_type(&value);
-                        let message = format!("Filter operator not supported on type {what}.");
-                        return Err(self.type_error(1123, &message));
-                    }
-                }
-                LOCAL_PROPERTY => {
-                    f.pc += 1;
-                    let Some(site) = site else { continue };
-                    let target = &f.locals[op.a as usize];
-                    let value = match self.known_slot(target, &site.name) {
-                        Some(value) => value.clone(),
-                        None => self.get_property(target, &site.name)?,
+            match op {
+                Op::Move { to, of } => f.set(to, f.at(of).clone()),
+                Op::Load { to, constant } => f.set(to, code.constants[constant as usize].clone()),
+                Op::Add { to, a, b } => {
+                    let value = match (f.at(a), f.at(b)) {
+                        (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
+                        (a, b) => self.add_values(a, b)?,
                     };
-                    f.push(value);
+                    f.set(to, value);
                 }
-                0x03 => return Err(Throw::Value(f.pop())),
-                0x04 => {
-                    let name = self.name(f, op.a)?;
-                    let this = f.pop();
-                    let value = match self.super_property(f, &this, &name)? {
-                        Some((vt, prop)) => self.get_trait(&this, &vt, prop, &name)?,
-                        None => match self.find_dynamic(&this, &name.key) {
-                            Some(value) => value,
-                            None => return Err(self.missing(&this, &name)),
+                Op::Sub { to, a, b } => self.calculate(f, to, a, b, |a, b| a - b)?,
+                Op::Mul { to, a, b } => self.calculate(f, to, a, b, |a, b| a * b)?,
+                Op::Div { to, a, b } => self.calculate(f, to, a, b, |a, b| a / b)?,
+                Op::Rem { to, a, b } => self.calculate(f, to, a, b, |a, b| a % b)?,
+                Op::AddNumber { to, a, number } => {
+                    let number = code.numbers[number as usize];
+                    let value = match f.at(a) {
+                        Value::Number(a) => Value::Number(a + number),
+                        Value::Int(a) => Value::Number(*a as f64 + number),
+                        a => self.add_values(a, &Value::Number(number))?,
+                    };
+                    f.set(to, value);
+                }
+                Op::SubNumber { to, a, number } => {
+                    let a = self.number_at(f, a)?;
+                    f.set(to, Value::Number(a - code.numbers[number as usize]));
+                }
+                Op::MulNumber { to, a, number } => {
+                    let a = self.number_at(f, a)?;
+                    f.set(to, Value::Number(a * code.numbers[number as usize]));
+                }
+                Op::DivNumber { to, a, number } => {
+                    let a = self.number_at(f, a)?;
+                    f.set(to, Value::Number(a / code.numbers[number as usize]));
+                }
+                Op::Step { to, a, by } => {
+                    let a = self.whole_at(f, a)?;
+                    f.set(to, Value::Int(a.wrapping_add(by)));
+                }
+                Op::Bits { code, to, a, b } => {
+                    let a = self.whole_at(f, a)?;
+                    let b = self.whole_at(f, b)?;
+                    f.set(
+                        to,
+                        match code {
+                            0xA5 => Value::Int(a.wrapping_shl(b as u32)),
+                            0xA6 => Value::Int(a.wrapping_shr(b as u32)),
+                            0xA7 => Value::Uint((a as u32).wrapping_shr(b as u32)),
+                            0xA8 => Value::Int(a & b),
+                            0xA9 => Value::Int(a | b),
+                            0xAA => Value::Int(a ^ b),
+                            0xC5 => Value::Int(a.wrapping_add(b)),
+                            0xC6 => Value::Int(a.wrapping_sub(b)),
+                            _ => Value::Int(a.wrapping_mul(b)),
                         },
-                    };
-                    f.push(value);
+                    );
                 }
-                0x05 => {
-                    let value = f.pop();
-                    let name = self.name(f, op.a)?;
-                    let this = f.pop();
-                    match self.super_property(f, &this, &name)? {
-                        Some((vt, prop)) => self.set_trait(&this, &vt, prop, &name, value, false)?,
-                        None => return Err(self.missing(&this, &name)),
+                Op::Negate { to, a } => {
+                    let a = self.number_at(f, a)?;
+                    f.set(to, Value::Number(-a));
+                }
+                Op::Not { to, a } => f.set(to, Value::Bool(!f.at(a).to_bool())),
+                Op::Compare { code, to, a, b } => {
+                    let result = self.compare(f.at(a), f.at(b), code)?;
+                    f.set(to, Value::Bool(result));
+                }
+                Op::Convert { to, a, kind } => {
+                    let value = match kind {
+                        Known::Int => Value::Int(self.whole_at(f, a)?),
+                        Known::Uint => Value::Uint(self.whole_at(f, a)? as u32),
+                        Known::Number => Value::Number(self.number_at(f, a)?),
+                        Known::Bool => Value::Bool(f.at(a).to_bool()),
+                        _ => f.at(a).clone(),
+                    };
+                    f.set(to, value);
+                }
+                Op::Coerce { to, a, name } => {
+                    let known = f.unit.names.get(name as usize).and_then(|n| n.known_kind());
+                    if known.is_some_and(|kind| self.fits(f.at(a), kind)) {
+                        if to != a {
+                            f.set(to, f.at(a).clone());
+                        }
+                        continue;
                     }
+                    let value = self.coerce(f.at(a).clone(), f.unit, name)?;
+                    f.set(to, value);
                 }
-                0x06 | 0x07 => {
-                    // Holds until the function returns.
-                    let space = if op.code == 0x06 {
-                        pool(&f.unit.abc.strings, op.a)?.clone()
-                    } else {
-                        let value = f.pop();
-                        let ns = self.namespace_of(&value)?;
-                        self.ns_names[ns.0 as usize].1.clone()
-                    };
-                    let old = std::mem::replace(&mut self.xml.default_space, space);
-                    f.outer_space.get_or_insert(old);
-                }
-                0x08 => f.locals[op.a as usize] = Value::Undefined,
 
-                0x10 => self.jump(f, op.a)?,
-                0x11 => {
-                    if f.pop().to_bool() {
-                        self.jump(f, op.a)?;
+                Op::Jump { target } => self.jump(f, target)?,
+                Op::Test { a, wanted, target } => {
+                    if f.at(a).to_bool() == wanted {
+                        self.jump(f, target)?;
                     }
                 }
-                0x12 => {
-                    if !f.pop().to_bool() {
-                        self.jump(f, op.a)?;
+                Op::If { code, a, b, target } => {
+                    if self.compare(f.at(a), f.at(b), code)? {
+                        self.jump(f, target)?;
                     }
                 }
-                0x0C..=0x0F | 0x13..=0x1A => {
-                    if self.compare(f, op.code)? {
-                        self.jump(f, op.a)?;
+                Op::IfNumber { code: kind, a, number, target } => {
+                    let number = code.numbers[number as usize];
+                    let result = match f.at(a) {
+                        Value::Int(a) => compare_numbers(*a as f64, number, kind),
+                        Value::Number(a) => compare_numbers(*a, number, kind),
+                        a => self.compare(a, &Value::Number(number), kind)?,
+                    };
+                    if result {
+                        self.jump(f, target)?;
                     }
                 }
-                0x1B => {
-                    let index = f.pop();
-                    let index = self.to_i32(&index)?;
-                    let targets = &code.switches[op.a as usize];
+                Op::Switch { a, table } => {
+                    let index = self.whole_at(f, a)?;
+                    let targets = &code.switches[table as usize];
                     let case = usize::try_from(index).ok().and_then(|i| targets.get(i + 1));
                     let target = *case.unwrap_or(&targets[0]);
                     self.jump(f, target)?;
                 }
-                0xAB..=0xB0 => {
-                    let result = self.compare(f, op.code)?;
-                    f.push(result);
-                }
 
-                0x1C | 0x30 => {
-                    let value = f.pop();
-                    if value.is_nothing() {
-                        return Err(self.type_error(
-                            if matches!(value, Value::Null) { 1009 } else { 1010 },
-                            if matches!(value, Value::Null) {
-                                "Cannot access a property or method of a null object reference."
-                            } else {
-                                "A term is undefined and has no properties."
-                            },
-                        ));
-                    }
-                    f.scopes.push(Scope { value, with: op.code == 0x1C });
+                Op::Get { to, of, site } => {
+                    let name = &code.sites[site as usize].name;
+                    let target = f.at(of);
+                    let value = match self.known_slot(target, name) {
+                        Some(value) => value.clone(),
+                        None => self.get_property(target, name)?,
+                    };
+                    f.set(to, value);
                 }
-                0x1D => drop(f.scopes.pop()),
-                0x1E => {
-                    let index = f.pop();
-                    let index = self.to_i32(&index)? as usize;
-                    let target = f.pop();
-                    let name = self.name_at(&target, index)?;
-                    f.push(name);
+                Op::Set { of, value, site, init } => {
+                    let name = &code.sites[site as usize].name;
+                    self.write(f.at(of), name, f.at(value).clone(), init)?;
                 }
-                0x23 => {
-                    let index = f.pop();
-                    let index = self.to_i32(&index)? as usize;
-                    let target = f.pop();
-                    let value = self.value_at(&target, index)?;
-                    f.push(value);
-                }
-                0x1F => {
-                    let index = f.pop();
-                    let index = self.to_i32(&index)? as usize;
-                    let target = f.pop();
-                    let next = self.next_index(&target, index)?;
-                    f.push(next as i32);
-                }
-                0x32 => {
-                    let mut target = f.locals[op.a as usize].clone();
-                    let index = self.to_i32(&f.locals[op.b as usize].clone())? as usize;
-                    let mut next = 0;
-                    if index == 0 {
-                        // Start with the object, then go up its prototypes.
-                        while !target.is_nothing() {
-                            next = self.next_index(&target, 0)?;
-                            if next != 0 {
-                                break;
-                            }
-                            target = self.prototype_of(&target);
+                Op::Index { to, of, key, at, name } => {
+                    let item = f.at(of).object().zip(list_index(f.at(key))).and_then(|(list, index)| {
+                        match &self.get(list).native {
+                            Native::Array(items) => items.get(index).cloned().flatten(),
+                            Native::Vector(vector) => vector.items.get(index).cloned(),
+                            _ => None,
                         }
-                    } else if !target.is_nothing() {
-                        next = self.next_index(&target, index)?;
-                        while next == 0 {
-                            target = self.prototype_of(&target);
-                            if target.is_nothing() {
-                                break;
-                            }
-                            next = self.next_index(&target, 0)?;
-                        }
-                    }
-                    f.locals[op.a as usize] = if next == 0 { Value::Null } else { target };
-                    f.locals[op.b as usize] = Value::Int(next as i32);
-                    f.push(next != 0);
-                }
-
-                0x20 => f.push(Value::Null),
-                0x21 => f.push(Value::Undefined),
-                0x24 | 0x25 => f.push(op.a as i32),
-                0x26 => f.push(true),
-                0x27 => f.push(false),
-                0x28 => f.push(f64::NAN),
-                0x29 => drop(f.pop()),
-                0x2A => {
-                    let top = f.stack.last().cloned().unwrap_or_default();
-                    f.push(top);
-                }
-                0x2B => {
-                    let (b, a) = (f.pop(), f.pop());
-                    f.push(b);
-                    f.push(a);
-                }
-                0x2C => f.push(pool(&f.unit.abc.strings, op.a)?.clone()),
-                0x2D => f.push(*pool(&f.unit.abc.ints, op.a)?),
-                0x2E => f.push(*pool(&f.unit.abc.uints, op.a)?),
-                0x2F => f.push(*pool(&f.unit.abc.doubles, op.a)?),
-                0x31 => {
-                    let ns = *pool(&f.unit.namespaces, op.a)?;
-                    let value = self.new_namespace(ns);
-                    f.push(value);
-                }
-
-                0x35..=0x39 => {
-                    let address = f.pop();
-                    let address = self.to_i32(&address)?;
-                    let size = [1, 2, 4, 4, 8][op.code as usize - 0x35];
-                    let b = self.memory(address, size, None)?;
-                    let word = [b[0], b[1], b[2], b[3]];
-                    f.push(match op.code {
-                        0x35 => Value::Int(b[0] as i32),
-                        0x36 => Value::Int(u16::from_le_bytes([b[0], b[1]]) as i32),
-                        0x37 => Value::Int(i32::from_le_bytes(word)),
-                        0x38 => Value::Number(f32::from_le_bytes(word) as f64),
-                        _ => Value::Number(f64::from_le_bytes(b)),
                     });
-                }
-                0x3A..=0x3E => {
-                    let address = f.pop();
-                    let address = self.to_i32(&address)?;
-                    let value = f.pop();
-                    let mut bytes = [0; 8];
-                    let size = [1, 2, 4, 4, 8][op.code as usize - 0x3A];
-                    match op.code {
-                        0x3D => {
-                            let value = self.to_number(&value)? as f32;
-                            bytes[..4].copy_from_slice(&value.to_le_bytes());
+                    let value = match item {
+                        Some(item) => item,
+                        None => {
+                            let (target, key) = (f.at(of).clone(), f.at(key).clone());
+                            f.set(at, target);
+                            f.set(at + 1, key);
+                            f.sp = at as usize + 2;
+                            self.plain(f, Raw { code: 0x66, a: name, b: 0, site: NONE }, code)?;
+                            f.pop()
                         }
-                        0x3E => bytes = self.to_number(&value)?.to_le_bytes(),
-                        _ => {
-                            let value = self.to_i32(&value)?;
-                            bytes[..4].copy_from_slice(&value.to_le_bytes());
-                        }
-                    }
-                    self.memory(address, size, Some(bytes))?;
-                }
-                0x50..=0x52 => {
-                    let value = f.pop();
-                    let value = self.to_i32(&value)?;
-                    f.push(match op.code {
-                        0x50 => value << 31 >> 31,
-                        0x51 => value as i8 as i32,
-                        _ => value as i16 as i32,
-                    });
-                }
-
-                0x40 => {
-                    let info = pool(&f.unit.abc.methods, op.a)?;
-                    let mut scope = f.func.scope.to_vec();
-                    scope.extend_from_slice(&f.scopes);
-                    let func = Func {
-                        code: Code::Abc(f.unit.clone(), op.a),
-                        name: pool(&f.unit.abc.strings, info.name)?.clone(),
-                        scope: Rc::new(scope),
-                        class: f.func.class,
-                        is_method: false,
                     };
-                    let function = self.new_function(Rc::new(func), None);
-                    f.push(function);
+                    f.set(to, value);
                 }
-                0x41 => {
-                    let args = self.take_args(f, op.a);
-                    let this = f.pop();
-                    let callee = f.pop();
-                    let this = if this.is_nothing() { f.global() } else { this };
-                    let result = self.call_value(&callee, &this, &args)?;
-                    self.give_back(args);
-                    f.push(result);
-                }
-                0x42 => {
-                    let args = self.take_args(f, op.a);
-                    let callee = f.pop();
-                    let result = self.construct_value(&callee, &args)?;
-                    self.give_back(args);
-                    f.push(result);
-                }
-                0x43 => {
-                    let args = f.pop_many(op.b);
-                    let this = f.pop();
-                    let vt = self.vtable(&this);
-                    let method = vt.and_then(|vt| vt.methods.get(op.a as usize).cloned());
-                    let Some(method) = method else {
-                        return Err(Throw::Fatal("a script calls a missing method".into()));
-                    };
-                    let result = self.call(&method, &this, &args)?;
-                    f.push(result);
-                }
-                0x44 => {
-                    let args = f.pop_many(op.b);
-                    let this = f.pop();
-                    let func = Func {
-                        code: Code::Abc(f.unit.clone(), op.a),
-                        name: Str::new(""),
-                        scope: f.func.scope.clone(),
-                        class: f.func.class,
-                        is_method: true,
-                    };
-                    let result = self.call(&Rc::new(func), &this, &args)?;
-                    f.push(result);
-                }
-                0x45 => {
-                    let result = self.call_super(f, op)?;
-                    f.push(result);
-                }
-                0x4E => drop(self.call_super(f, op)?),
-                0x46 | 0x4C | 0x4F => {
-                    if let Some(site) = site.filter(|_| op.code != 0x4C) {
-                        let args = self.take_args(f, op.b);
-                        let target = f.pop();
-                        let result = self.call_property(&target, &site.name, &args)?;
-                        self.give_back(args);
-                        if op.code == 0x46 {
-                            f.push(result);
-                        }
+                Op::SetIndex { of, key, value, at, name } => {
+                    if let Some(list) = f.at(of).object()
+                        && let Some(index) = list_index(f.at(key))
+                        && let Native::Array(items) = &mut self.get_mut(list).native
+                        && let Some(item) = items.get_mut(index)
+                    {
+                        *item = Some(f.at(value).clone());
                         continue;
                     }
-                    let args = f.pop_many(op.b);
-                    let key = self.dictionary_key(f, op.a, 0);
-                    let name = match key {
-                        Some(key) => {
-                            f.pop();
-                            PropName::new(Rc::new([PUBLIC]), key)
-                        }
-                        None => self.name(f, op.a)?,
-                    };
-                    let target = f.pop();
-                    let result = if op.code == 0x4C {
-                        let function = self.get_property(&target, &name)?;
-                        self.call_value(&function, &Value::Null, &args)?
-                    } else {
-                        self.call_property(&target, &name, &args)?
-                    };
-                    if op.code != 0x4F {
-                        f.push(result);
+                    if let Some(list) = f.at(of).object()
+                        && let Some(index) = list_index(f.at(key))
+                        && let Native::Vector(vector) = &self.get(list).native
+                        && self.fits(f.at(value), vector.kind)
+                        && let Native::Vector(vector) = &mut self.get_mut(list).native
+                        && let Some(item) = vector.items.get_mut(index)
+                    {
+                        *item = f.at(value).clone();
+                        continue;
                     }
-                }
-                0x47 => return Ok(Value::Undefined),
-                0x48 => return Ok(f.pop()),
-                0x49 => {
-                    let args = self.take_args(f, op.a);
-                    let this = f.pop();
-                    if let Some(base) = f.func.class.and_then(|c| self.class(c).base) {
-                        self.construct_on(base, &this, &args)?;
+                    let all = [of, key, value].map(|reg| f.at(reg).clone());
+                    for (reg, value) in (at..).zip(all) {
+                        f.set(reg, value);
                     }
-                    self.give_back(args);
+                    f.sp = at as usize + 3;
+                    self.plain(f, Raw { code: 0x61, a: name, b: 0, site: NONE }, code)?;
                 }
-                0x4A => {
-                    let args = self.take_args(f, op.b);
-                    let made;
-                    let name = match site {
-                        Some(site) => &site.name,
-                        None => {
-                            made = self.name(f, op.a)?;
-                            &made
-                        }
+                Op::Slot { to, of, slot } => {
+                    let Value::Object(o) = f.at(of) else { return Err(self.null_target()) };
+                    let value = self.get(*o).slots.get(slot as usize).cloned().unwrap_or_default();
+                    f.set(to, value);
+                }
+                Op::SetSlot { of, value, slot } => {
+                    if f.at(of).is_nothing() {
+                        return Err(self.null_target());
+                    }
+                    self.set_slot(f.at(of), slot, f.at(value).clone())?;
+                }
+                Op::Lex { to, site } => {
+                    let site = &code.sites[site as usize];
+                    let Some(target) = self.find_at(f, site)? else {
+                        return Err(self.undefined(&site.name));
                     };
-                    let target = f.pop();
-                    let callee = self.get_property(&target, name)?;
+                    let value = match self.known_slot(&target, &site.name) {
+                        Some(value) => value.clone(),
+                        None => self.get_property(&target, &site.name)?,
+                    };
+                    f.set(to, value);
+                }
+                Op::Find { to, site, strict } => {
+                    let site = &code.sites[site as usize];
+                    let found = match self.find_at(f, site)? {
+                        Some(found) => found,
+                        None if strict => return Err(self.undefined(&site.name)),
+                        None => f.global(),
+                    };
+                    f.set(to, found);
+                }
+                Op::PushScope { of, with } => {
+                    let value = f.at(of).clone();
+                    if value.is_nothing() {
+                        return Err(self.null_error(&value));
+                    }
+                    f.scopes.push(Scope { value, with });
+                }
+                Op::PopScope => drop(f.scopes.pop()),
+                Op::ScopeAt { to, index } => {
+                    let value = f.scopes.get(index as usize).map(|s| s.value.clone());
+                    f.set(to, value.unwrap_or_default());
+                }
+
+                Op::CallSite { to, this, args, count, site } => {
+                    let name = &code.sites[site as usize].name;
+                    let result = self.call_property(f.at(this), name, f.list(args, count))?;
+                    f.put(to, result);
+                }
+                Op::Call { to, of, this, args, count } => {
+                    let global;
+                    let this = match f.at(this) {
+                        Value::Undefined | Value::Null => {
+                            global = f.global();
+                            &global
+                        }
+                        this => this,
+                    };
+                    let result = self.call_value(f.at(of), this, f.list(args, count))?;
+                    f.put(to, result);
+                }
+                Op::New { to, of, args, count } => {
+                    let result = self.construct_value(f.at(of), f.list(args, count))?;
+                    f.set(to, result);
+                }
+                Op::NewSite { to, of, args, count, site } => {
+                    let name = &code.sites[site as usize].name;
+                    let callee = self.get_property(f.at(of), name)?;
                     if !self.is_callable(&callee) {
                         let message = format!("{} is not a constructor.", name.text());
                         return Err(self.type_error(1115, &message));
                     }
-                    let result = self.construct_value(&callee, &args)?;
-                    self.give_back(args);
-                    f.push(result);
+                    let result = self.construct_value(&callee, f.list(args, count))?;
+                    f.set(to, result);
                 }
-                0x53 => {
-                    let args = f.pop_many(op.a);
-                    let base = f.pop();
-                    let kind = match args.first() {
-                        None | Some(Value::Undefined | Value::Null) => Kind::Any,
-                        Some(value) => match self.class_id(value) {
-                            Some(id) => self.kind_of_class(id),
-                            None => Kind::Any,
-                        },
-                    };
-                    if self.class_id(&base) != Some(self.core.vector) {
-                        return Err(self.type_error(1127, "Type application attempted on a non-parameterized type."));
-                    }
-                    let class = self.vector_class(kind);
-                    f.push(self.class(class).object);
-                }
-                0x55 => {
-                    let items = f.pop_many(op.a.saturating_mul(2));
-                    let object = self.new_object();
-                    for pair in items.as_chunks::<2>().0 {
-                        let key = self.to_key(&pair[0])?;
-                        self.get_mut(object).table_mut().set(key, pair[1].clone());
-                    }
-                    f.push(object);
-                }
-                0x56 => {
-                    let items = f.pop_many(op.a);
-                    let array = self.new_array(items);
-                    f.push(array);
-                }
-                0x57 => {
-                    let activation = self.new_activation(f.unit, f.method, &code.traits, 0)?;
-                    f.push(activation);
-                }
-                0x58 => {
-                    let base = f.pop();
-                    let mut scope = f.func.scope.to_vec();
-                    scope.extend_from_slice(&f.scopes);
-                    let class = self.new_class(f.unit, op.a, &base, &scope)?;
-                    f.push(class);
-                }
-                0x5A => {
-                    let Some(traits) = code.catch_traits.get(op.a as usize) else {
-                        return Err(Throw::Fatal("a script has a broken catch block".into()));
-                    };
-                    let scope = self.new_activation(f.unit, f.method, traits, op.a + 1)?;
-                    f.push(scope);
-                }
-                0x59 => {
-                    let name = self.name(f, op.a)?;
-                    let target = f.pop();
-                    if let Some(found) = xml::descendants(self, &target, name) {
-                        f.push(found);
-                        continue;
-                    }
-                    let message = format!(
-                        "Descendants operator (..) not supported on type {}",
-                        self.describe_type(&target)
-                    );
-                    return Err(self.type_error(1016, &message));
-                }
-
-                0x5D | 0x5E => {
-                    if let Some(site) = site {
-                        let found = match self.find_at(f, site)? {
-                            Some(found) => found,
-                            None if op.code == 0x5D => return Err(self.undefined(&site.name)),
-                            None => f.global(),
-                        };
-                        f.push(found);
-                        continue;
-                    }
-                    let name = self.name(f, op.a)?;
-                    let found = if op.code == 0x5D {
-                        self.find_strict(f, &name)?
-                    } else {
-                        let found = self.find_scope(f, &name)?;
-                        found.unwrap_or_else(|| f.global())
-                    };
-                    f.push(found);
-                }
-                0x5F => {
-                    let name = self.name(f, op.a)?;
-                    let global = self.find_global(f.unit.domain, &name)?;
-                    f.push(global.map_or(Value::Undefined, Value::Object));
-                }
-                0x60 => {
-                    let Some(site) = site else {
-                        return Err(Throw::Fatal("a script looks up an incomplete name".into()));
-                    };
-                    let Some(target) = self.find_at(f, site)? else {
-                        return Err(self.undefined(&site.name));
-                    };
-                    let value = self.get_property(&target, &site.name)?;
-                    f.push(value);
-                }
-                0x61 | 0x68 => {
-                    let value = f.pop();
-                    if let Some(site) = site {
-                        let target = f.pop();
-                        self.write(&target, &site.name, value, op.code == 0x68)?;
-                        continue;
-                    }
-                    let key = self.dictionary_key(f, op.a, 0);
-                    if let Some(key) = key {
-                        f.pop();
-                        if let Value::Object(target) = f.pop() {
-                            self.get_mut(target).table_mut().set(key, value);
-                        }
-                        continue;
-                    }
-                    if let Some((target, index)) = self.fast_index(f, op.a)
-                        && let Native::Array(items) = &mut self.get_mut(target).native
-                        && let Some(item) = items.get_mut(index)
-                    {
-                        *item = Some(value);
-                        f.pop();
-                        f.pop();
-                        continue;
-                    }
-                    let name = self.name(f, op.a)?;
-                    let target = f.pop();
-                    self.write(&target, &name, value, op.code == 0x68)?;
-                }
-                0x62 => {
-                    let value = f.locals[op.a as usize].clone();
-                    f.push(value);
-                }
-                0x63 => f.locals[op.a as usize] = f.pop(),
-                0xD0..=0xD3 => {
-                    let value = f.locals[op.code as usize - 0xD0].clone();
-                    f.push(value);
-                }
-                0xD4..=0xD7 => f.locals[op.code as usize - 0xD4] = f.pop(),
-                0x64 => {
-                    let global = f.global();
-                    f.push(global);
-                }
-                0x65 => {
-                    let value = f.scopes.get(op.a as usize).map(|s| s.value.clone());
-                    f.push(value.unwrap_or_default());
-                }
-                0x67 => {
-                    let value = f.func.scope.get(op.a as usize).map(|s| s.value.clone());
-                    f.push(value.unwrap_or_default());
-                }
-                0x66 => {
-                    if let Some(site) = site {
-                        if let Some(top) = f.stack.last_mut()
-                            && let Some(value) = self.known_slot(top, &site.name)
-                        {
-                            *top = value.clone();
-                            continue;
-                        }
-                        let target = f.pop();
-                        let value = self.get_property(&target, &site.name)?;
-                        f.push(value);
-                        continue;
-                    }
-                    if let Some((target, index)) = self.fast_index(f, op.a) {
-                        let value = match &self.get(target).native {
-                            Native::Array(items) => items.get(index).cloned().flatten(),
-                            Native::Vector(vector) => vector.items.get(index).cloned(),
-                            _ => None,
-                        };
-                        if let Some(value) = value {
-                            f.pop();
-                            f.pop();
-                            f.push(value);
-                            continue;
-                        }
-                    }
-                    let name = match self.dictionary_key(f, op.a, 0) {
-                        Some(key) => {
-                            f.pop();
-                            PropName::new(Rc::new([PUBLIC]), key)
-                        }
-                        None => self.name(f, op.a)?,
-                    };
-                    let target = f.pop();
-                    let value = self.get_property(&target, &name)?;
-                    f.push(value);
-                }
-                0x6A => {
-                    let name = match self.dictionary_key(f, op.a, 0) {
-                        Some(key) => {
-                            f.pop();
-                            PropName::new(Rc::new([PUBLIC]), key)
-                        }
-                        None => self.name(f, op.a)?,
-                    };
-                    let target = f.pop();
-                    let deleted = self.delete_property(&target, &name)?;
-                    f.push(deleted);
-                }
-                0x6C | 0x6E => {
-                    let target = if op.code == 0x6C { f.pop() } else { f.global() };
-                    let Value::Object(o) = &target else {
-                        return Err(self.type_error(
-                            1009,
-                            "Cannot access a property or method of a null object reference.",
-                        ));
-                    };
-                    let slot = (op.a as usize).wrapping_sub(1);
-                    let value = self.get(*o).slots.get(slot).cloned().unwrap_or_default();
-                    f.push(value);
-                }
-                0x6D | 0x6F => {
-                    let value = f.pop();
-                    let target = if op.code == 0x6D { f.pop() } else { f.global() };
-                    if target.is_nothing() {
-                        return Err(self.type_error(
-                            1009,
-                            "Cannot access a property or method of a null object reference.",
-                        ));
-                    }
-                    self.set_slot(&target, op.a.wrapping_sub(1), value)?;
-                }
-
-                0x70 => {
-                    let value = f.pop();
-                    let value = self.to_str(&value)?;
-                    f.push(value);
-                }
-                0x71 | 0x72 => {
-                    let value = f.pop();
-                    if op.code == 0x71
-                        && let Some(markup) = xml::to_markup(self, &value)
-                    {
-                        f.push(markup);
-                        continue;
-                    }
-                    let text = self.to_str(&value)?;
-                    f.push(crate::builtins::escape_xml(&text, op.code == 0x72));
-                }
-                0x73 | 0x83 => {
-                    if !matches!(f.stack.last(), Some(Value::Int(_))) {
-                        let value = f.pop();
-                        let value = self.to_i32(&value)?;
-                        f.push(value);
+                Op::Super { this, args, count } => {
+                    if let Some(base) = f.func.class.and_then(|c| self.class(c).base) {
+                        self.construct_on(base, f.at(this), f.list(args, count))?;
                     }
                 }
-                0x74 | 0x88 => {
-                    let value = f.pop();
-                    let value = self.to_i32(&value)? as u32;
-                    f.push(value);
+                Op::Return { of } => return Ok(std::mem::take(&mut f.regs[of as usize])),
+                Op::ReturnNothing => return Ok(Value::Undefined),
+                Op::Throw { of } => return Err(Throw::Value(f.at(of).clone())),
+                Op::Plain { index, top } => {
+                    f.sp = top as usize;
+                    self.plain(f, code.plain[index as usize], code)?;
                 }
-                0x75 | 0x84 => {
-                    if !matches!(f.stack.last(), Some(Value::Number(_))) {
-                        let value = f.pop();
-                        let value = self.to_number(&value)?;
-                        f.push(value);
-                    }
-                }
-                0x76 | 0x81 => {
-                    let value = f.pop().to_bool();
-                    f.push(value);
-                }
-                0x77 => {
-                    let top = f.stack.last().cloned().unwrap_or_default();
-                    if top.is_nothing() {
-                        return Err(self.type_error(
-                            if matches!(top, Value::Null) { 1009 } else { 1010 },
-                            if matches!(top, Value::Null) {
-                                "Cannot access a property or method of a null object reference."
-                            } else {
-                                "A term is undefined and has no properties."
-                            },
-                        ));
-                    }
-                }
-                0x80 => {
-                    let value = f.pop();
-                    let value = self.coerce(value, f.unit, op.a)?;
-                    f.push(value);
-                }
-                0x82 => {}
-                0x85 => {
-                    let value = f.pop();
-                    let value = self.coerce_kind(value, Kind::Str)?;
-                    f.push(value);
-                }
-                0x89 => {
-                    if matches!(f.stack.last(), Some(Value::Undefined)) {
-                        f.pop();
-                        f.push(Value::Null);
-                    }
-                }
-                0x86 | 0xB2 => {
-                    // Checking a type by name must run the script defining it.
-                    let unit = f.unit;
-                    let name = pool(&unit.names, op.a)?;
-                    if let Some(fixed) = &name.fixed
-                        && op.a != 0
-                        && !name.is_resolved()
-                    {
-                        self.find_scope(f, fixed)?;
-                    }
-                    let kind = self.resolve_kind(f.unit, op.a)?;
-                    let value = f.pop();
-                    let matches = self.matches(&value, kind);
-                    f.push(if op.code == 0xB2 {
-                        Value::Bool(matches)
-                    } else if matches {
-                        value
-                    } else {
-                        Value::Null
-                    });
-                }
-                0x87 | 0xB3 => {
-                    let class = f.pop();
-                    let value = f.pop();
-                    let Some(id) = self.class_id(&class) else {
-                        if class.is_nothing() {
-                            return Err(self.type_error(
-                                1009,
-                                "Cannot access a property or method of a null object reference.",
-                            ));
-                        }
-                        return Err(self.type_error(1041, "The right-hand side of operator must be a class."));
-                    };
-                    let matches = self.is_type(&value, id);
-                    f.push(if op.code == 0xB3 {
-                        Value::Bool(matches)
-                    } else if matches {
-                        value
-                    } else {
-                        Value::Null
-                    });
-                }
-                0xB1 => {
-                    let class = f.pop();
-                    let value = f.pop();
-                    let result = self.instance_of(&value, &class)?;
-                    f.push(result);
-                }
-                0xB4 => {
-                    let target = f.pop();
-                    let key = f.pop();
-                    let result = self.is_in(&key, &target)?;
-                    f.push(result);
-                }
-
-                0x90 => {
-                    let value = f.pop();
-                    let value = self.to_number(&value)?;
-                    f.push(-value);
-                }
-                0x91 | 0x93 => {
-                    let value = f.pop();
-                    let value = self.to_number(&value)?;
-                    f.push(if op.code == 0x91 { value + 1.0 } else { value - 1.0 });
-                }
-                0x92 | 0x94 => {
-                    let value = self.to_number(&f.locals[op.a as usize].clone())?;
-                    let value = if op.code == 0x92 { value + 1.0 } else { value - 1.0 };
-                    f.locals[op.a as usize] = Value::Number(value);
-                }
-                0xC0 | 0xC1 => {
-                    let value = f.pop();
-                    let value = self.to_i32(&value)?;
-                    let by = if op.code == 0xC0 { 1 } else { -1 };
-                    f.push(value.wrapping_add(by));
-                }
-                0xC2 | 0xC3 => {
-                    let value = self.to_i32(&f.locals[op.a as usize].clone())?;
-                    let by = if op.code == 0xC2 { 1 } else { -1 };
-                    f.locals[op.a as usize] = Value::Int(value.wrapping_add(by));
-                }
-                0x95 => {
-                    let value = f.pop();
-                    f.push(Value::str(self.type_of(&value)));
-                }
-                0x96 => {
-                    let value = f.pop().to_bool();
-                    f.push(!value);
-                }
-                0x97 => {
-                    let value = f.pop();
-                    let value = self.to_i32(&value)?;
-                    f.push(!value);
-                }
-                0xA0..=0xA4 if f.calculate(op.code) => {}
-                0xA0 => {
-                    let (b, a) = (f.pop(), f.pop());
-                    let result = self.add_values(&a, &b)?;
-                    f.push(result);
-                }
-                0xA1..=0xA4 => {
-                    let (b, a) = (f.pop(), f.pop());
-                    let a = self.to_number(&a)?;
-                    let b = self.to_number(&b)?;
-                    f.push(match op.code {
-                        0xA1 => a - b,
-                        0xA2 => a * b,
-                        0xA3 => a / b,
-                        _ => a % b,
-                    });
-                }
-                0xA5..=0xAA | 0xC5..=0xC7 => {
-                    let (b, a) = (f.pop(), f.pop());
-                    let a = self.to_i32(&a)?;
-                    let b = self.to_i32(&b)?;
-                    f.push(match op.code {
-                        0xA5 => Value::Int(a.wrapping_shl(b as u32)),
-                        0xA6 => Value::Int(a.wrapping_shr(b as u32)),
-                        0xA7 => Value::Uint((a as u32).wrapping_shr(b as u32)),
-                        0xA8 => Value::Int(a & b),
-                        0xA9 => Value::Int(a | b),
-                        0xAA => Value::Int(a ^ b),
-                        0xC5 => Value::Int(a.wrapping_add(b)),
-                        0xC6 => Value::Int(a.wrapping_sub(b)),
-                        _ => Value::Int(a.wrapping_mul(b)),
-                    });
-                }
-                0xC4 => {
-                    let value = f.pop();
-                    let value = self.to_i32(&value)?;
-                    f.push(value.wrapping_neg());
-                }
-                other => {
-                    return Err(Throw::Fatal(format!("unknown script instruction {other:#04x}")));
-                }
+                Op::Broken => return Err(Throw::Fatal("a script's instructions do not fit together".into())),
             }
         }
+    }
+
+    /// Arithmetic on two values that are nearly always numbers.
+    #[inline(always)]
+    fn calculate(&mut self, f: &mut Frame, to: Reg, a: Reg, b: Reg, sum: impl Fn(f64, f64) -> f64) -> Res<()> {
+        let result = match (f.at(a), f.at(b)) {
+            (Value::Number(a), Value::Number(b)) => sum(*a, *b),
+            (a, b) => {
+                let a = self.to_number(a)?;
+                sum(a, self.to_number(b)?)
+            }
+        };
+        f.set(to, Value::Number(result));
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn number_at(&mut self, f: &Frame, reg: Reg) -> Res<f64> {
+        match f.at(reg) {
+            Value::Number(n) => Ok(*n),
+            Value::Int(n) => Ok(*n as f64),
+            value => self.to_number(value),
+        }
+    }
+
+    #[inline(always)]
+    fn whole_at(&mut self, f: &Frame, reg: Reg) -> Res<i32> {
+        match f.at(reg) {
+            Value::Int(n) => Ok(*n),
+            value => self.to_i32(value),
+        }
+    }
+
+    #[cold]
+    fn null_target(&mut self) -> Throw {
+        self.null_error(&Value::Null)
+    }
+
+    /// Runs an instruction the way Flash describes it, on a stack.
+    fn plain(&mut self, f: &mut Frame, op: Raw, code: &Decoded) -> Res<()> {
+        match op.code {
+            0x78 => {
+                let value = f.top();
+                if !xml::is_xml(self, &value) {
+                    let what = self.describe_type(&value);
+                    let message = format!("Filter operator not supported on type {what}.");
+                    return Err(self.type_error(1123, &message));
+                }
+            }
+            0x04 => {
+                let name = self.name(f, op.a)?;
+                let this = f.pop();
+                let value = match self.super_property(f, &this, &name)? {
+                    Some((vt, prop)) => self.get_trait(&this, &vt, prop, &name)?,
+                    None => match self.find_dynamic(&this, &name.key) {
+                        Some(value) => value,
+                        None => return Err(self.missing(&this, &name)),
+                    },
+                };
+                f.push(value);
+            }
+            0x05 => {
+                let value = f.pop();
+                let name = self.name(f, op.a)?;
+                let this = f.pop();
+                match self.super_property(f, &this, &name)? {
+                    Some((vt, prop)) => self.set_trait(&this, &vt, prop, &name, value, false)?,
+                    None => return Err(self.missing(&this, &name)),
+                }
+            }
+            0x06 | 0x07 => {
+                // Holds until the function returns.
+                let space = if op.code == 0x06 {
+                    pool(&f.unit.abc.strings, op.a)?.clone()
+                } else {
+                    let value = f.pop();
+                    let ns = self.namespace_of(&value)?;
+                    self.ns_names[ns.0 as usize].1.clone()
+                };
+                let old = std::mem::replace(&mut self.xml.default_space, space);
+                f.outer_space.get_or_insert(old);
+            }
+            0x1E => {
+                let index = f.pop();
+                let index = self.to_i32(&index)? as usize;
+                let target = f.pop();
+                let name = self.name_at(&target, index)?;
+                f.push(name);
+            }
+            0x23 => {
+                let index = f.pop();
+                let index = self.to_i32(&index)? as usize;
+                let target = f.pop();
+                let value = self.value_at(&target, index)?;
+                f.push(value);
+            }
+            0x1F => {
+                let index = f.pop();
+                let index = self.to_i32(&index)? as usize;
+                let target = f.pop();
+                let next = self.next_index(&target, index)?;
+                f.push(next as i32);
+            }
+            0x32 => {
+                let mut target = f.regs[op.a as usize].clone();
+                let index = self.to_i32(&f.regs[op.b as usize].clone())? as usize;
+                let mut next = 0;
+                if index == 0 {
+                    // Start with the object, then go up its prototypes.
+                    while !target.is_nothing() {
+                        next = self.next_index(&target, 0)?;
+                        if next != 0 {
+                            break;
+                        }
+                        target = self.prototype_of(&target);
+                    }
+                } else if !target.is_nothing() {
+                    next = self.next_index(&target, index)?;
+                    while next == 0 {
+                        target = self.prototype_of(&target);
+                        if target.is_nothing() {
+                            break;
+                        }
+                        next = self.next_index(&target, 0)?;
+                    }
+                }
+                f.regs[op.a as usize] = if next == 0 { Value::Null } else { target };
+                f.regs[op.b as usize] = Value::Int(next as i32);
+                f.push(next != 0);
+            }
+
+            0x2B => {
+                let (b, a) = (f.pop(), f.pop());
+                f.push(b);
+                f.push(a);
+            }
+            0x31 => {
+                let ns = *pool(&f.unit.namespaces, op.a)?;
+                let value = self.new_namespace(ns);
+                f.push(value);
+            }
+
+            0x35..=0x39 => {
+                let address = f.pop();
+                let address = self.to_i32(&address)?;
+                let size = [1, 2, 4, 4, 8][op.code as usize - 0x35];
+                let b = self.memory(address, size, None)?;
+                let word = [b[0], b[1], b[2], b[3]];
+                f.push(match op.code {
+                    0x35 => Value::Int(b[0] as i32),
+                    0x36 => Value::Int(u16::from_le_bytes([b[0], b[1]]) as i32),
+                    0x37 => Value::Int(i32::from_le_bytes(word)),
+                    0x38 => Value::Number(f32::from_le_bytes(word) as f64),
+                    _ => Value::Number(f64::from_le_bytes(b)),
+                });
+            }
+            0x3A..=0x3E => {
+                let address = f.pop();
+                let address = self.to_i32(&address)?;
+                let value = f.pop();
+                let mut bytes = [0; 8];
+                let size = [1, 2, 4, 4, 8][op.code as usize - 0x3A];
+                match op.code {
+                    0x3D => {
+                        let value = self.to_number(&value)? as f32;
+                        bytes[..4].copy_from_slice(&value.to_le_bytes());
+                    }
+                    0x3E => bytes = self.to_number(&value)?.to_le_bytes(),
+                    _ => {
+                        let value = self.to_i32(&value)?;
+                        bytes[..4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                self.memory(address, size, Some(bytes))?;
+            }
+            0x50..=0x52 => {
+                let value = f.pop();
+                let value = self.to_i32(&value)?;
+                f.push(match op.code {
+                    0x50 => value << 31 >> 31,
+                    0x51 => value as i8 as i32,
+                    _ => value as i16 as i32,
+                });
+            }
+
+            0x40 => {
+                let info = pool(&f.unit.abc.methods, op.a)?;
+                let mut scope = f.func.scope.to_vec();
+                scope.extend_from_slice(&f.scopes);
+                let func = Func {
+                    code: Code::Abc(f.unit.clone(), op.a),
+                    name: pool(&f.unit.abc.strings, info.name)?.clone(),
+                    scope: Rc::new(scope),
+                    class: f.func.class,
+                    is_method: false,
+                };
+                let function = self.new_function(Rc::new(func), None);
+                f.push(function);
+            }
+            0x43 => {
+                let args = f.pop_many(op.b);
+                let this = f.pop();
+                let vt = self.vtable(&this);
+                let method = vt.and_then(|vt| vt.methods.get(op.a as usize).cloned());
+                let Some(method) = method else {
+                    return Err(Throw::Fatal("a script calls a missing method".into()));
+                };
+                let result = self.call(&method, &this, &args)?;
+                f.push(result);
+            }
+            0x44 => {
+                let args = f.pop_many(op.b);
+                let this = f.pop();
+                let func = Func {
+                    code: Code::Abc(f.unit.clone(), op.a),
+                    name: Str::new(""),
+                    scope: f.func.scope.clone(),
+                    class: f.func.class,
+                    is_method: true,
+                };
+                let result = self.call(&Rc::new(func), &this, &args)?;
+                f.push(result);
+            }
+            0x45 => {
+                let result = self.call_super(f, op)?;
+                f.push(result);
+            }
+            0x4E => drop(self.call_super(f, op)?),
+            0x46 | 0x4C | 0x4F => {
+                let args = f.pop_many(op.b);
+                let key = self.dictionary_key(f, op.a);
+                let name = match key {
+                    Some(key) => {
+                        f.pop();
+                        PropName::new(Rc::new([PUBLIC]), key)
+                    }
+                    None => self.name(f, op.a)?,
+                };
+                let target = f.pop();
+                let result = if op.code == 0x4C {
+                    let function = self.get_property(&target, &name)?;
+                    self.call_value(&function, &Value::Null, &args)?
+                } else {
+                    self.call_property(&target, &name, &args)?
+                };
+                if op.code != 0x4F {
+                    f.push(result);
+                }
+            }
+            0x4A => {
+                let args = f.pop_many(op.b);
+                let name = &self.name(f, op.a)?;
+                let target = f.pop();
+                let callee = self.get_property(&target, name)?;
+                if !self.is_callable(&callee) {
+                    let message = format!("{} is not a constructor.", name.text());
+                    return Err(self.type_error(1115, &message));
+                }
+                let result = self.construct_value(&callee, &args)?;
+                f.push(result);
+            }
+            0x53 => {
+                let args = f.pop_many(op.a);
+                let base = f.pop();
+                let kind = match args.first() {
+                    None | Some(Value::Undefined | Value::Null) => Kind::Any,
+                    Some(value) => match self.class_id(value) {
+                        Some(id) => self.kind_of_class(id),
+                        None => Kind::Any,
+                    },
+                };
+                if self.class_id(&base) != Some(self.core.vector) {
+                    return Err(self.type_error(1127, "Type application attempted on a non-parameterized type."));
+                }
+                let class = self.vector_class(kind);
+                f.push(self.class(class).object);
+            }
+            0x55 => {
+                let items = f.pop_many(op.a.saturating_mul(2));
+                let object = self.new_object();
+                for pair in items.as_chunks::<2>().0 {
+                    let key = self.to_key(&pair[0])?;
+                    self.get_mut(object).table_mut().set(key, pair[1].clone());
+                }
+                f.push(object);
+            }
+            0x56 => {
+                let items = f.pop_many(op.a);
+                let array = self.new_array(items);
+                f.push(array);
+            }
+            0x57 => {
+                let activation = self.new_activation(f.unit, f.method, &code.traits, 0)?;
+                f.push(activation);
+            }
+            0x58 => {
+                let base = f.pop();
+                let mut scope = f.func.scope.to_vec();
+                scope.extend_from_slice(&f.scopes);
+                let class = self.new_class(f.unit, op.a, &base, &scope)?;
+                f.push(class);
+            }
+            0x5A => {
+                let Some(traits) = code.catch_traits.get(op.a as usize) else {
+                    return Err(Throw::Fatal("a script has a broken catch block".into()));
+                };
+                let scope = self.new_activation(f.unit, f.method, traits, op.a + 1)?;
+                f.push(scope);
+            }
+            0x59 => {
+                let name = self.name(f, op.a)?;
+                let target = f.pop();
+                if let Some(found) = xml::descendants(self, &target, name) {
+                    f.push(found);
+                    return Ok(());
+                }
+                let message = format!(
+                    "Descendants operator (..) not supported on type {}",
+                    self.describe_type(&target)
+                );
+                return Err(self.type_error(1016, &message));
+            }
+
+            0x5D | 0x5E => {
+                let name = self.name(f, op.a)?;
+                let found = if op.code == 0x5D {
+                    self.find_strict(f, &name)?
+                } else {
+                    let found = self.find_scope(f, &name)?;
+                    found.unwrap_or_else(|| f.global())
+                };
+                f.push(found);
+            }
+            0x5F => {
+                let name = self.name(f, op.a)?;
+                let global = self.find_global(f.unit.domain, &name)?;
+                f.push(global.map_or(Value::Undefined, Value::Object));
+            }
+            0x60 => {
+                return Err(Throw::Fatal("a script looks up an incomplete name".into()));
+            }
+            0x61 | 0x68 => {
+                let value = f.pop();
+                let key = self.dictionary_key(f, op.a);
+                if let Some(key) = key {
+                    f.pop();
+                    if let Value::Object(target) = f.pop() {
+                        self.get_mut(target).table_mut().set(key, value);
+                    }
+                    return Ok(());
+                }
+                let name = self.name(f, op.a)?;
+                let target = f.pop();
+                self.write(&target, &name, value, op.code == 0x68)?;
+            }
+            0x64 => {
+                let global = f.global();
+                f.push(global);
+            }
+            0x67 => {
+                let value = f.func.scope.get(op.a as usize).map(|s| s.value.clone());
+                f.push(value.unwrap_or_default());
+            }
+            0x66 => {
+                let name = match self.dictionary_key(f, op.a) {
+                    Some(key) => {
+                        f.pop();
+                        PropName::new(Rc::new([PUBLIC]), key)
+                    }
+                    None => self.name(f, op.a)?,
+                };
+                let target = f.pop();
+                let value = self.get_property(&target, &name)?;
+                f.push(value);
+            }
+            0x6A => {
+                let name = match self.dictionary_key(f, op.a) {
+                    Some(key) => {
+                        f.pop();
+                        PropName::new(Rc::new([PUBLIC]), key)
+                    }
+                    None => self.name(f, op.a)?,
+                };
+                let target = f.pop();
+                let deleted = self.delete_property(&target, &name)?;
+                f.push(deleted);
+            }
+            0x6E => {
+                let Value::Object(o) = f.global() else { return Err(self.null_target()) };
+                let slot = (op.a as usize).wrapping_sub(1);
+                let value = self.get(o).slots.get(slot).cloned().unwrap_or_default();
+                f.push(value);
+            }
+            0x6F => {
+                let value = f.pop();
+                let target = f.global();
+                if target.is_nothing() {
+                    return Err(self.null_target());
+                }
+                self.set_slot(&target, op.a.wrapping_sub(1), value)?;
+            }
+
+            0x70 => {
+                let value = f.pop();
+                let value = self.to_str(&value)?;
+                f.push(value);
+            }
+            0x71 | 0x72 => {
+                let value = f.pop();
+                if op.code == 0x71
+                    && let Some(markup) = xml::to_markup(self, &value)
+                {
+                    f.push(markup);
+                    return Ok(());
+                }
+                let text = self.to_str(&value)?;
+                f.push(crate::builtins::escape_xml(&text, op.code == 0x72));
+            }
+            0x77 => {
+                let top = f.top();
+                if top.is_nothing() {
+                    return Err(self.null_error(&top));
+                }
+            }
+            0x85 => {
+                let value = f.pop();
+                let value = self.coerce_kind(value, Kind::Str)?;
+                f.push(value);
+            }
+            0x89 => {
+                if matches!(f.top(), Value::Undefined) {
+                    f.pop();
+                    f.push(Value::Null);
+                }
+            }
+            0x86 | 0xB2 => {
+                // Checking a type by name must run the script defining it.
+                let unit = f.unit;
+                let name = pool(&unit.names, op.a)?;
+                if let Some(fixed) = &name.fixed
+                    && op.a != 0
+                    && !name.is_resolved()
+                {
+                    self.find_scope(f, fixed)?;
+                }
+                let kind = self.resolve_kind(f.unit, op.a)?;
+                let value = f.pop();
+                let matches = self.matches(&value, kind);
+                f.push(if op.code == 0xB2 {
+                    Value::Bool(matches)
+                } else if matches {
+                    value
+                } else {
+                    Value::Null
+                });
+            }
+            0x87 | 0xB3 => {
+                let class = f.pop();
+                let value = f.pop();
+                let Some(id) = self.class_id(&class) else {
+                    if class.is_nothing() {
+                        return Err(self.type_error(
+                            1009,
+                            "Cannot access a property or method of a null object reference.",
+                        ));
+                    }
+                    return Err(self.type_error(1041, "The right-hand side of operator must be a class."));
+                };
+                let matches = self.is_type(&value, id);
+                f.push(if op.code == 0xB3 {
+                    Value::Bool(matches)
+                } else if matches {
+                    value
+                } else {
+                    Value::Null
+                });
+            }
+            0xB1 => {
+                let class = f.pop();
+                let value = f.pop();
+                let result = self.instance_of(&value, &class)?;
+                f.push(result);
+            }
+            0xB4 => {
+                let target = f.pop();
+                let key = f.pop();
+                let result = self.is_in(&key, &target)?;
+                f.push(result);
+            }
+
+            0x95 => {
+                let value = f.pop();
+                f.push(Value::str(self.type_of(&value)));
+            }
+            0x97 => {
+                let value = f.pop();
+                let value = self.to_i32(&value)?;
+                f.push(!value);
+            }
+            0xC4 => {
+                let value = f.pop();
+                let value = self.to_i32(&value)?;
+                f.push(value.wrapping_neg());
+            }
+            other => {
+                return Err(Throw::Fatal(format!("unknown script instruction {other:#04x}")));
+            }
+        }
+        Ok(())
     }
 
     fn jump(&mut self, f: &mut Frame, target: u32) -> Res<()> {
@@ -1509,22 +1321,6 @@ impl Vm {
         if init { self.init_property(target, name, value) } else { self.set_property(target, name, value) }
     }
 
-    /// Recognises `object[whole number]` so arrays avoid the general path.
-    fn fast_index(&self, f: &Frame, name: u32) -> Option<(crate::value::Obj, usize)> {
-        let name = f.unit.names.get(name as usize)?;
-        if name.name.is_some() || !name.ns.as_ref()?.contains(&PUBLIC) {
-            return None;
-        }
-        let length = f.stack.len();
-        let index = match f.stack.last()? {
-            Value::Int(i) => usize::try_from(*i).ok()?,
-            Value::Uint(i) => *i as usize,
-            Value::Number(n) if *n >= 0.0 && *n <= u32::MAX as f64 && n.fract() == 0.0 => *n as usize,
-            _ => return None,
-        };
-        Some((f.stack.get(length.checked_sub(2)?)?.object()?, index))
-    }
-
     fn prototype_of(&self, value: &Value) -> Value {
         match value {
             Value::Object(o) => self.get(*o).proto.map_or(Value::Null, Value::Object),
@@ -1537,7 +1333,7 @@ impl Vm {
     /// Position after `index`, or 0 at the end. Array items come first.
     pub fn next_index(&mut self, target: &Value, index: usize) -> Res<usize> {
         let Value::Object(o) = target else { return Ok(0) };
-        if self.is_native(target, "Proxy") {
+        if self.is_proxy(target) {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextNameIndex")));
             let next = self.call_property(target, &name, &[Value::Int(index as i32)])?;
             return Ok(self.to_i32(&next)?.max(0) as usize);
@@ -1573,7 +1369,7 @@ impl Vm {
 
     pub fn name_at(&mut self, target: &Value, index: usize) -> Res<Value> {
         let Value::Object(o) = target else { return Ok(Value::Undefined) };
-        if self.is_native(target, "Proxy") {
+        if self.is_proxy(target) {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextName")));
             return self.call_property(target, &name, &[Value::Int(index as i32)]);
         }
@@ -1587,7 +1383,7 @@ impl Vm {
 
     pub fn value_at(&mut self, target: &Value, index: usize) -> Res<Value> {
         let Value::Object(o) = target else { return Ok(Value::Undefined) };
-        if self.is_native(target, "Proxy") {
+        if self.is_proxy(target) {
             let name = PropName::new(Rc::new([crate::vm::PROXY]), Key::Str(Str::new("nextValue")));
             return self.call_property(target, &name, &[Value::Int(index as i32)]);
         }
@@ -1825,6 +1621,36 @@ impl Vm {
 
 /// Longest text a script may build.
 pub const MAX_TEXT: usize = 1 << 28;
+
+/// A position in a list, if the value is one.
+#[inline]
+fn list_index(value: &Value) -> Option<usize> {
+    match value {
+        Value::Int(i) => usize::try_from(*i).ok(),
+        Value::Uint(i) => Some(*i as usize),
+        Value::Number(n) if *n >= 0.0 && *n <= u32::MAX as f64 && n.fract() == 0.0 => Some(*n as usize),
+        _ => None,
+    }
+}
+
+/// Does what an instruction that compares or jumps asks about two numbers.
+#[inline(always)]
+fn compare_numbers(a: f64, b: f64, code: u8) -> bool {
+    match code {
+        0x13 | 0x19 | 0xAB | 0xAC => a == b,
+        0x14 | 0x1A => a != b,
+        0x15 | 0xAD => a < b,
+        0x17 | 0xAF => a > b,
+        0x16 | 0xAE => a <= b,
+        0x18 | 0xB0 => a >= b,
+        // Comparisons with NaN are neither true nor false, so these differ
+        // from the opposite comparison.
+        0x0C => !matches!(a.partial_cmp(&b), Some(Ordering::Less)),
+        0x0E => !matches!(a.partial_cmp(&b), Some(Ordering::Greater)),
+        0x0D => !matches!(a.partial_cmp(&b), Some(Ordering::Less | Ordering::Equal)),
+        _ => !matches!(a.partial_cmp(&b), Some(Ordering::Greater | Ordering::Equal)),
+    }
+}
 
 fn plain_number(value: &Value) -> f64 {
     match value {

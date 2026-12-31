@@ -100,7 +100,7 @@ pub fn register(vm: &mut Vm) {
         let object = vm.get_mut(object);
         object.proto = Some(class_prototype);
         if object.vt.class != vm_class(&class_table) {
-            object.vt = class_table.clone();
+            object.set_vtable(class_table.clone());
             object.slots.clear();
         }
     }

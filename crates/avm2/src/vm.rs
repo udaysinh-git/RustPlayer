@@ -65,17 +65,18 @@ pub struct PropName {
     /// `*`, used by XML.
     pub any: bool,
     /// The tables this name was last found in, and where.
-    cache: Cell<[(u32, Prop); 2]>,
+    cache: [Cell<(u32, Prop)>; 2],
 }
 
 impl PropName {
     pub fn new(ns: Rc<[Ns]>, key: Key) -> Self {
-        Self { ns, key, attribute: false, any: false, cache: Cell::new([(0, Prop::Slot(0, false)); 2]) }
+        Self { ns, key, attribute: false, any: false, cache: [const { Cell::new((0, Prop::Slot(0, false))) }; 2] }
     }
 
     /// Where this name is in a table it was found in before.
+    #[inline]
     fn known(&self, table: u32) -> Option<Prop> {
-        self.cache.get().iter().find(|(id, _)| *id == table).map(|(_, prop)| *prop)
+        self.cache.iter().map(Cell::get).find(|(id, _)| *id == table).map(|(_, prop)| prop)
     }
 
     pub fn public(name: &str) -> Self {
@@ -113,6 +114,12 @@ impl Name {
     /// The class with this name is known to exist.
     pub fn is_resolved(&self) -> bool {
         self.kind.get().is_some()
+    }
+
+    /// The type this names, if it was looked up before.
+    #[inline]
+    pub fn known_kind(&self) -> Option<Kind> {
+        self.kind.get()
     }
 }
 
@@ -182,6 +189,8 @@ impl VTable {
 
 pub struct Object {
     pub vt: Rc<VTable>,
+    /// The number of `vt`, which is looked at far more often than the rest.
+    kind: u32,
     pub slots: Vec<Value>,
     pub table: Option<Box<Table>>,
     pub proto: Option<Obj>,
@@ -211,6 +220,20 @@ pub struct HostHooks {
 }
 
 impl Object {
+    fn new(vt: Rc<VTable>, slots: Vec<Value>, proto: Option<Obj>, native: Native) -> Self {
+        Self { kind: vt.id, vt, slots, table: None, proto, native, listeners: Vec::new() }
+    }
+
+    #[inline]
+    pub fn kind(&self) -> u32 {
+        self.kind
+    }
+
+    pub fn set_vtable(&mut self, vt: Rc<VTable>) {
+        self.kind = vt.id;
+        self.vt = vt;
+    }
+
     pub fn table_mut(&mut self) -> &mut Table {
         self.table.get_or_insert_default()
     }
@@ -292,7 +315,7 @@ pub struct Unit {
     pub namespaces: Vec<Ns>,
     pub domain: usize,
     /// Code of each method that has run.
-    pub code: Vec<OnceCell<Box<crate::interp::Decoded>>>,
+    pub code: Vec<OnceCell<Box<crate::lower::Decoded>>>,
     pub activations: RefCell<HashMap<(u32, u32), Rc<VTable>>>,
     /// Global object of each script once it has started.
     pub globals: RefCell<Vec<Option<Obj>>>,
@@ -370,6 +393,8 @@ pub struct Vm {
     pub spare_values: Vec<Vec<Value>>,
     pub spare_scopes: Vec<Vec<Scope>>,
     native_classes: HashMap<String, ClassId>,
+    /// `flash.utils.Proxy`, once it exists.
+    proxy: Option<ClassId>,
 }
 
 impl Vm {
@@ -421,6 +446,7 @@ impl Vm {
             spare_values: Vec::new(),
             spare_scopes: Vec::new(),
             native_classes: HashMap::default(),
+            proxy: None,
         };
         vm.namespace(NsKind::Public, &Str::new(""));
         vm.namespace(NsKind::Public, &Str::new(AS3_URI));
@@ -463,7 +489,7 @@ impl Vm {
         self.error("TypeError", id, message)
     }
 
-    fn null_error(&mut self, value: &Value) -> Throw {
+    pub fn null_error(&mut self, value: &Value) -> Throw {
         if matches!(value, Value::Undefined) {
             self.type_error(1010, "A term is undefined and has no properties.")
         } else {
@@ -497,10 +523,12 @@ impl Vm {
 
     // ----- Objects -----
 
+    #[inline]
     pub fn get(&self, object: Obj) -> &Object {
         self.objects[object.0 as usize].as_ref().expect("live object")
     }
 
+    #[inline]
     pub fn get_mut(&mut self, object: Obj) -> &mut Object {
         self.objects[object.0 as usize].as_mut().expect("live object")
     }
@@ -525,14 +553,12 @@ impl Vm {
     /// Creates an instance without running its constructor.
     pub fn alloc(&mut self, class: ClassId) -> Obj {
         let info = self.class(class);
-        let object = Object {
-            vt: info.instance.clone(),
-            slots: info.instance.slots.iter().map(|s| s.default.clone()).collect(),
-            table: None,
-            proto: Some(info.prototype),
-            native: (info.alloc)(),
-            listeners: Vec::new(),
-        };
+        let object = Object::new(
+            info.instance.clone(),
+            info.instance.slots.iter().map(|s| s.default.clone()).collect(),
+            Some(info.prototype),
+            (info.alloc)(),
+        );
         self.add(object)
     }
 
@@ -666,7 +692,7 @@ impl Vm {
             return None;
         }
         let prop = vt.find(&name.ns, text)?;
-        name.cache.set([(vt.id, prop), name.cache.get()[0]]);
+        name.cache[1].set(name.cache[0].replace((vt.id, prop)));
         Some(prop)
     }
 
@@ -678,9 +704,10 @@ impl Vm {
     }
 
     /// The variable with a name that was looked up on this kind of object before.
+    #[inline]
     pub fn known_slot(&self, target: &Value, name: &PropName) -> Option<&Value> {
         let object = self.get(target.object()?);
-        match name.known(object.vt.id)? {
+        match name.known(object.kind)? {
             Prop::Slot(slot, _) => object.slots.get(slot as usize),
             _ => None,
         }
@@ -688,6 +715,7 @@ impl Vm {
 
     /// Sets a variable that was looked up before, if the value needs no more
     /// than a simple check. Hands the value back otherwise.
+    #[inline]
     fn set_known(
         &mut self,
         target: &Value,
@@ -696,12 +724,12 @@ impl Vm {
         init: bool,
     ) -> Result<(), Value> {
         let Value::Object(o) = target else { return Err(value) };
-        let table = &self.get(*o).vt;
-        let Some(Prop::Slot(slot, constant)) = name.known(table.id) else { return Err(value) };
+        let object = self.get(*o);
+        let Some(Prop::Slot(slot, constant)) = name.known(object.kind) else { return Err(value) };
         if constant && !init {
             return Err(value);
         }
-        let kind = match table.slots.get(slot as usize).map(|s| &s.kind) {
+        let kind = match object.vt.slots.get(slot as usize).map(|s| &s.kind) {
             Some(SlotKind::Fixed(kind)) => Some(*kind),
             Some(SlotKind::Named(_, 0)) => Some(Kind::Any),
             Some(SlotKind::Named(unit, name)) => {
@@ -709,26 +737,31 @@ impl Vm {
             }
             None => None,
         };
-        let fits = match (kind, &value) {
-            (Some(Kind::Any), _)
-            | (Some(Kind::Number), Value::Number(_))
-            | (Some(Kind::Int), Value::Int(_))
-            | (Some(Kind::Uint), Value::Uint(_))
-            | (Some(Kind::Bool), Value::Bool(_))
-            | (Some(Kind::Str), Value::Str(_) | Value::Null)
-            | (Some(Kind::Class(_)), Value::Null) => true,
-            (Some(Kind::Number), Value::Int(n)) => {
-                value = Value::Number(*n as f64);
-                true
-            }
-            (Some(Kind::Class(id)), Value::Object(v)) => self.get(*v).vt.class == id,
-            _ => false,
-        };
-        if !fits {
+        if let (Some(Kind::Number), Value::Int(n)) = (kind, &value) {
+            value = Value::Number(*n as f64);
+        }
+        if !kind.is_some_and(|kind| self.fits(&value, kind)) {
             return Err(value);
         }
         self.get_mut(*o).slots[slot as usize] = value;
         Ok(())
+    }
+
+    /// Whether a variable can take a value as it is. No does not mean that
+    /// it cannot take it at all.
+    #[inline]
+    pub fn fits(&self, value: &Value, kind: Kind) -> bool {
+        match (kind, value) {
+            (Kind::Any, _)
+            | (Kind::Number, Value::Number(_))
+            | (Kind::Int, Value::Int(_))
+            | (Kind::Uint, Value::Uint(_))
+            | (Kind::Bool, Value::Bool(_))
+            | (Kind::Str, Value::Str(_) | Value::Null)
+            | (Kind::Class(_), Value::Null) => true,
+            (Kind::Class(id), Value::Object(o)) => self.get(*o).vt.class == id,
+            _ => false,
+        }
     }
 
     pub fn get_property(&mut self, target: &Value, name: &PropName) -> Res<Value> {
@@ -878,9 +911,9 @@ impl Vm {
         Value::Object(prototype)
     }
 
-    fn is_proxy(&self, target: &Value) -> bool {
-        match self.native_classes.get("Proxy") {
-            Some(proxy) => self.class_of(target).is_some_and(|c| self.is_subclass(c, *proxy)),
+    pub fn is_proxy(&self, target: &Value) -> bool {
+        match self.proxy {
+            Some(proxy) => self.class_of(target).is_some_and(|c| self.is_subclass(c, proxy)),
             None => false,
         }
     }
@@ -903,6 +936,7 @@ impl Vm {
         self.store(target, name, value, true)
     }
 
+    #[inline]
     fn store(&mut self, target: &Value, name: &PropName, value: Value, init: bool) -> Res<()> {
         let value = match self.set_known(target, name, value, init) {
             Ok(()) => return Ok(()),
@@ -1086,6 +1120,13 @@ impl Vm {
     }
 
     pub fn call_property(&mut self, target: &Value, name: &PropName, args: &[Value]) -> Res<Value> {
+        if let Value::Object(o) = target {
+            let object = self.get(*o);
+            if let Some(Prop::Method(m)) = name.known(object.kind) {
+                let method = object.vt.methods[m as usize].clone();
+                return self.call(&method, target, args);
+            }
+        }
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
         let prop = self.find(&vt, name);
         if let Some(Prop::Method(m)) = prop {
@@ -1153,6 +1194,7 @@ impl Vm {
         self.coerce_kind(value.clone(), Kind::Class(id))
     }
 
+    #[inline]
     pub fn call(&mut self, func: &Rc<Func>, this: &Value, args: &[Value]) -> Res<Value> {
         if self.depth >= MAX_DEPTH {
             return Err(self.stack_overflow());
@@ -1406,14 +1448,12 @@ impl Vm {
         let scope = Rc::new(Vec::new());
         // Methods of the global object need the object in their scope, so make
         // the object first and swap in its real table afterwards.
-        let global = self.add(Object {
-            vt: base.clone(),
-            slots: Vec::new(),
-            table: None,
-            proto: Some(self.class(self.core.object).prototype),
-            native: Native::Global,
-            listeners: Vec::new(),
-        });
+        let global = self.add(Object::new(
+            base.clone(),
+            Vec::new(),
+            Some(self.class(self.core.object).prototype),
+            Native::Global,
+        ));
         let value = Value::Object(global);
         let mut scopes = Vec::clone(&scope);
         scopes.push(Scope { value: value.clone(), with: false });
@@ -1422,7 +1462,7 @@ impl Vm {
         let vt = self.build_vtable(&base, unit, &script.traits, core, None, scopes.clone(), true)?;
         let object = self.get_mut(global);
         object.slots = vt.slots.iter().map(|s| s.default.clone()).collect();
-        object.vt = Rc::new(vt);
+        object.set_vtable(Rc::new(vt));
         unit.globals.borrow_mut()[index] = Some(global);
         let func = Func {
             code: Code::Abc(unit.clone(), script.method),
@@ -1601,14 +1641,12 @@ impl Vm {
             }
         };
         let slots = vt.slots.iter().map(|s| s.default.clone()).collect();
-        let object = Object {
+        let object = Object::new(
             vt,
             slots,
-            table: None,
-            proto: None,
-            native: Native::None,
-            listeners: Vec::new(),
-        };
+            None,
+            Native::None,
+        );
         Ok(Value::Object(self.add(object)))
     }
 
@@ -1753,7 +1791,7 @@ impl Vm {
         )?;
         let target = self.get_mut(object);
         target.slots = table.slots.iter().map(|s| s.default.clone()).collect();
-        target.vt = Rc::new(table);
+        target.set_vtable(Rc::new(table));
 
         unit.classes.borrow_mut()[index as usize] = Some(object);
         let init = Func {
@@ -1898,7 +1936,12 @@ impl Vm {
         Ok(kind)
     }
 
+    #[inline]
     pub fn coerce(&mut self, value: Value, unit: &Rc<Unit>, type_name: u32) -> Res<Value> {
+        let known = unit.names.get(type_name as usize).and_then(|n| n.kind.get());
+        if known.is_some_and(|kind| self.fits(&value, kind)) {
+            return Ok(value);
+        }
         let kind = self.resolve_kind(unit, type_name)?;
         self.coerce_kind(value, kind)
     }
@@ -2205,14 +2248,12 @@ impl Vm {
             list.push((ns, Definition::Global(global)));
         }
         let proto = Some(self.class(self.core.object).prototype);
-        let added = self.add(Object {
-            vt: Rc::new(vt),
+        let added = self.add(Object::new(
+            Rc::new(vt),
             slots,
-            table: None,
             proto,
-            native: Native::Global,
-            listeners: Vec::new(),
-        });
+            Native::Global,
+        ));
         debug_assert_eq!(added, global);
         self.builtin_global = Some(added);
     }
@@ -2382,23 +2423,19 @@ impl Builder<'_> {
             Some(object) => vm.class(*object).instance.clone(),
             None => instance.clone(),
         };
-        let prototype = vm.add(Object {
-            vt: object_table,
-            slots: Vec::new(),
-            table: None,
-            proto: base.map(|b| vm.class(b).prototype),
-            native: Native::None,
-            listeners: Vec::new(),
-        });
+        let prototype = vm.add(Object::new(
+            object_table,
+            Vec::new(),
+            base.map(|b| vm.class(b).prototype),
+            Native::None,
+        ));
         let class_proto = vm.native_classes.get("Class").map(|c| vm.class(*c).prototype);
-        let object = vm.add(Object {
-            vt: Rc::new(statics),
-            slots: self.values,
-            table: None,
-            proto: class_proto,
-            native: Native::Class(id),
-            listeners: Vec::new(),
-        });
+        let object = vm.add(Object::new(
+            Rc::new(statics),
+            self.values,
+            class_proto,
+            Native::Class(id),
+        ));
         let constructor = Key::Str(Str::new("constructor"));
         vm.get_mut(prototype).table_mut().set_hidden(constructor, Value::Object(object));
         let init = self.init.map(|code| {
@@ -2430,6 +2467,9 @@ impl Builder<'_> {
             source: None,
         });
         vm.native_classes.insert(name.to_string(), id);
+        if &*name == "Proxy" {
+            vm.proxy = Some(id);
+        }
         if vm.native_classes.contains_key("Function") {
             for (name, code) in self.prototype {
                 let function = vm.native_function(name, code);
