@@ -1049,7 +1049,9 @@ mod tests {
         let picture = picture();
         let mut mask = Mask::new(64, 48).unwrap();
         mask.data_mut().iter_mut().enumerate().for_each(|(n, value)| *value = (n * 5) as u8);
-        for place in [(1.0, 1.0, 7.3, -4.6), (1.0, 1.0, -9.0, 30.0), (2.5, 1.7, -8.2, 3.1), (-1.0, 0.4, 50.2, 1.3)]
+        // None of these look exactly at the border between two pixels, where both
+        // neighbours are right.
+        for place in [(1.0, 1.0, 7.3, -4.6), (1.0, 1.0, -9.0, 30.0), (2.5, 1.7, -8.2, 3.1), (-1.0, 0.4, 50.2, 1.45)]
         {
             for (smooth, mask, opacity) in [(false, None, 1.0), (false, Some(&mask), 0.5), (true, None, 1.0)] {
                 let place = Transform::from_row(place.0, 0.0, 0.0, place.1, place.2, place.3);
