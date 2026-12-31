@@ -58,6 +58,14 @@ pub enum KeyEffect {
     Text,
 }
 
+/// What a game plays. Speakers ask for more whenever they need it, on their own
+/// thread, so a slow frame does not leave a gap.
+pub trait Sound: Send {
+    /// Writes the next part: pairs of left and right between -1 and 1, `rate`
+    /// pairs per second.
+    fn fill(&mut self, out: &mut [[f32; 2]], rate: u32);
+}
+
 /// A loaded game. Engines get no access to files or the network: they are
 /// given the game's bytes and can only hand back pixels.
 pub trait Machine {
@@ -71,10 +79,10 @@ pub trait Machine {
     }
     /// Row by row pixels as `0x00RRGGBB`, `width * height` long.
     fn framebuffer(&self) -> &[u32];
-    /// Sound made since the last call: left and right in turn, 44,100 of each
-    /// per second, between -1 and 1.
-    fn audio(&mut self) -> Vec<f32> {
-        Vec::new()
+    /// The game's sound, if it can make any. From this call until the result is
+    /// dropped, sound follows the pace of whoever fills buffers with it.
+    fn sound(&mut self) -> Option<Box<dyn Sound>> {
+        None
     }
     /// Saved games that changed since the last call, by name. `closing` asks
     /// for everything, because the game is about to end.

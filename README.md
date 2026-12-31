@@ -8,7 +8,7 @@ Adobe ended support for Flash Player in December 2020 and blocked Flash content 
 
 It targets Windows and Linux. macOS may come later.
 
-**Expect most Flash games to break.** Pictures, text, sound and saved games were only just added, and nobody has played a full game from start to finish in RustPlayer yet. Games written in ActionScript 1 or 2, which covers most Flash games made before 2007, do not run their code at all.
+**Expect most Flash games to break.** The Happy Wheels demo is the first game someone has played through a level in RustPlayer. No other full game has been tried yet. Games written in ActionScript 1 or 2, which covers most Flash games made before 2007, do not run their code at all.
 
 ## Progress
 
@@ -35,7 +35,7 @@ Last updated: 31 December 2026
 - [ ] 3D
 - [ ] ActionScript 1 and 2
 
-CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,846 match so far. Most of the others need player features from the list above.
+CI runs 2,991 ActionScript 3 programs from Ruffle's test suite and compares their output with the original Flash Player's. 1,850 match so far. Most of the others need player features from the list above.
 
 ### Other systems
 
@@ -53,6 +53,8 @@ There are no releases yet. Open the latest successful run on the [Actions page](
 rustplayer game.swf                 play a file
 rustplayer info game.swf            list what a Flash file contains and what is missing
 rustplayer shot game.swf out.png 10 save frame 10 as an image
+rustplayer sound game.swf out.wav 90
+                                    save the sound of the first 90 frames
 rustplayer trace game.swf 10        run 10 frames and print what the scripts write
 
 rustplayer shot game.swf out.png 90 steps.txt
