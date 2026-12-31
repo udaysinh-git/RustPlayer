@@ -662,12 +662,63 @@ impl Vm {
         }
     }
 
-    pub fn get_property(&mut self, target: &Value, name: &PropName) -> Res<Value> {
-        if let Value::Object(o) = target {
-            let object = self.get(*o);
-            if let Some(Prop::Slot(slot, _)) = name.known(object.vt.id) {
-                return Ok(object.slots[slot as usize].clone());
+    /// The variable with a name that was looked up on this kind of object before.
+    pub fn known_slot(&self, target: &Value, name: &PropName) -> Option<&Value> {
+        let object = self.get(target.object()?);
+        match name.known(object.vt.id)? {
+            Prop::Slot(slot, _) => object.slots.get(slot as usize),
+            _ => None,
+        }
+    }
+
+    /// Sets a variable that was looked up before, if the value needs no more
+    /// than a simple check. Hands the value back otherwise.
+    fn set_known(
+        &mut self,
+        target: &Value,
+        name: &PropName,
+        mut value: Value,
+        init: bool,
+    ) -> Result<(), Value> {
+        let Value::Object(o) = target else { return Err(value) };
+        let table = &self.get(*o).vt;
+        let Some(Prop::Slot(slot, constant)) = name.known(table.id) else { return Err(value) };
+        if constant && !init {
+            return Err(value);
+        }
+        let kind = match table.slots.get(slot as usize).map(|s| &s.kind) {
+            Some(SlotKind::Fixed(kind)) => Some(*kind),
+            Some(SlotKind::Named(_, 0)) => Some(Kind::Any),
+            Some(SlotKind::Named(unit, name)) => {
+                unit.names.get(*name as usize).and_then(|n| n.kind.get())
             }
+            None => None,
+        };
+        let fits = match (kind, &value) {
+            (Some(Kind::Any), _)
+            | (Some(Kind::Number), Value::Number(_))
+            | (Some(Kind::Int), Value::Int(_))
+            | (Some(Kind::Uint), Value::Uint(_))
+            | (Some(Kind::Bool), Value::Bool(_))
+            | (Some(Kind::Str), Value::Str(_) | Value::Null)
+            | (Some(Kind::Class(_)), Value::Null) => true,
+            (Some(Kind::Number), Value::Int(n)) => {
+                value = Value::Number(*n as f64);
+                true
+            }
+            (Some(Kind::Class(id)), Value::Object(v)) => self.get(*v).vt.class == id,
+            _ => false,
+        };
+        if !fits {
+            return Err(value);
+        }
+        self.get_mut(*o).slots[slot as usize] = value;
+        Ok(())
+    }
+
+    pub fn get_property(&mut self, target: &Value, name: &PropName) -> Res<Value> {
+        if let Some(value) = self.known_slot(target, name) {
+            return Ok(value.clone());
         }
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
         if xml::is_xml(self, target)
@@ -838,6 +889,10 @@ impl Vm {
     }
 
     fn store(&mut self, target: &Value, name: &PropName, value: Value, init: bool) -> Res<()> {
+        let value = match self.set_known(target, name, value, init) {
+            Ok(()) => return Ok(()),
+            Err(value) => value,
+        };
         let Some(vt) = self.vtable(target) else { return Err(self.null_error(target)) };
         if xml::is_xml(self, target) {
             return xml::set(self, target, name, &value);
