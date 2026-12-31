@@ -1,5 +1,7 @@
 //! flash.filters, and what they do to pixels.
 
+use std::sync::Arc;
+
 use rp_avm2::builtins::{arg, array};
 use rp_avm2::{Kind as Type, Res, Value, Vm};
 use rp_swf::Filter;
@@ -454,39 +456,35 @@ fn blur_columns<const N: usize>(
 /// What an object with filters looked like last time. Filters are slow and most
 /// objects look the same for many frames.
 pub struct Painted {
-    before: Pixmap,
-    after: Pixmap,
+    before: Arc<Pixmap>,
+    after: Arc<Pixmap>,
     filters: Vec<Filter>,
     zoom: f32,
 }
 
 /// Applies all filters to a layer, or finds the result of doing so before.
-pub fn apply_all<'a>(
-    kept: &'a mut Option<Box<Painted>>,
-    layer: Pixmap,
+pub fn apply_all(
+    kept: &mut Option<Box<Painted>>,
+    layer: Arc<Pixmap>,
     filters: &[Filter],
     zoom: f32,
-) -> &'a Pixmap {
+) -> Arc<Pixmap> {
     let same = |old: &Painted| {
         old.zoom == zoom
             && old.filters == filters
             && old.before.width() == layer.width()
             && old.before.data() == layer.data()
     };
-    if !kept.as_deref().is_some_and(same) {
-        let mut after = layer.clone();
-        for filter in filters {
-            apply(&mut after, filter, zoom, zoom);
-        }
-        *kept = None;
-        return &kept
-            .insert(Box::new(Painted { before: layer, after, filters: filters.to_vec(), zoom }))
-            .after;
+    if let Some(old) = kept.as_deref().filter(|old| same(old)) {
+        return old.after.clone();
     }
-    let old = kept.get_or_insert_with(|| {
-        Box::new(Painted { before: layer.clone(), after: layer, filters: Vec::new(), zoom })
-    });
-    &old.after
+    let mut after = Pixmap::clone(&layer);
+    for filter in filters {
+        apply(&mut after, filter, zoom, zoom);
+    }
+    let after = Arc::new(after);
+    *kept = Some(Box::new(Painted { before: layer, after: after.clone(), filters: filters.to_vec(), zoom }));
+    after
 }
 
 #[cfg(test)]

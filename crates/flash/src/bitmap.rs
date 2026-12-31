@@ -1,12 +1,12 @@
 //! Bitmap and BitmapData.
 
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rp_avm2::builtins::{arg, array, bytes, int_arg, nothing, number_arg, text_arg};
 use rp_avm2::{Kind as Type, Native, Res, Value, Vm};
 use rp_swf::ColorTransform;
-use tiny_skia::{IntSize, Mask, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{IntSize, Mask, Pixmap, PixmapMut, PixmapPaint, Transform};
 
 use crate::geom::{self, make, read_color, read_matrix};
 use crate::stage::{self, Kind, host, node_of, player};
@@ -14,12 +14,49 @@ use crate::stage::{self, Kind, host, node_of, player};
 /// Pixels that several objects can share. Stored with colours multiplied by
 /// alpha, as Flash does.
 pub struct Surface {
-    pub pixels: Pixmap,
+    /// Copied before a change if the last scene still needs it.
+    pub pixels: Arc<Pixmap>,
     pub transparent: bool,
     pub disposed: bool,
 }
 
-pub type Picture = Rc<RefCell<Surface>>;
+pub type Picture = Arc<Shared>;
+
+pub struct Shared(RwLock<Surface>);
+
+impl Shared {
+    fn new(surface: Surface) -> Picture {
+        Arc::new(Self(RwLock::new(surface)))
+    }
+
+    pub fn borrow(&self) -> RwLockReadGuard<'_, Surface> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, Surface> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The pixels of a bitmap at one moment, to draw with one colour transform.
+pub struct Look {
+    pub pixels: Arc<Pixmap>,
+    pub tinted: OnceLock<Pixmap>,
+}
+
+impl Look {
+    pub fn new(surface: &Surface) -> Self {
+        Self { pixels: surface.pixels.clone(), tinted: OnceLock::new() }
+    }
+
+    /// The pixels and the opacity to draw them with. Always pass the same colour.
+    pub fn tinted(&self, color: ColorTransform) -> (&Pixmap, f32) {
+        if color.multiply[..3] == [1.0; 3] && color.add == [0.0; 4] {
+            return (self.pixels.as_ref(), color.multiply[3].clamp(0.0, 1.0));
+        }
+        (self.tinted.get_or_init(|| tint(&self.pixels, color)), 1.0)
+    }
+}
 
 type Rgba = [u8; 4];
 
@@ -27,14 +64,18 @@ impl Surface {
     pub fn new(image: rp_swf::Image) -> Option<Picture> {
         let size = IntSize::from_wh(image.width as u32, image.height as u32)?;
         let transparent = image.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
-        let pixels = Pixmap::from_vec(image.pixels, size)?;
-        Some(Rc::new(RefCell::new(Self { pixels, transparent, disposed: false })))
+        let pixels = Arc::new(Pixmap::from_vec(image.pixels, size)?);
+        Some(Shared::new(Self { pixels, transparent, disposed: false }))
     }
 
     fn blank(width: u32, height: u32, transparent: bool, color: Rgba) -> Option<Self> {
         let mut pixels = Pixmap::new(width, height)?;
         pixels.data_mut().as_chunks_mut::<4>().0.fill(color);
-        Some(Self { pixels, transparent, disposed: false })
+        Some(Self { pixels: Arc::new(pixels), transparent, disposed: false })
+    }
+
+    fn data_mut(&mut self) -> &mut [u8] {
+        Arc::make_mut(&mut self.pixels).data_mut()
     }
 
     fn at(&self, x: i32, y: i32) -> Option<usize> {
@@ -51,7 +92,7 @@ impl Surface {
             color[3] = 255;
         }
         if let Some(at) = self.at(x, y) {
-            self.pixels.data_mut().as_chunks_mut::<4>().0[at] = color;
+            self.data_mut().as_chunks_mut::<4>().0[at] = color;
         }
     }
 
@@ -141,7 +182,7 @@ fn mix(a: Rgba, b: Rgba, part: u32) -> Rgba {
 /// way. Returns false if this cannot be done.
 pub fn blit(
     picture: &Pixmap,
-    canvas: &mut Pixmap,
+    canvas: &mut PixmapMut,
     place: Transform,
     smooth: bool,
     color: ColorTransform,
@@ -208,7 +249,7 @@ pub fn blit(
 
 pub fn picture_of(vm: &Vm, value: &Value) -> Option<Picture> {
     match &vm.get(value.object()?).native {
-        Native::Shared(data) => data.clone().downcast::<RefCell<Surface>>().ok(),
+        Native::Shared(data) => data.downcast_ref::<Picture>().cloned(),
         _ => None,
     }
 }
@@ -224,7 +265,7 @@ fn own(vm: &mut Vm, value: &Value) -> Res<Picture> {
 
 pub fn wrap(vm: &mut Vm, picture: Picture) -> Value {
     let class = vm.native_class("BitmapData");
-    Value::Object(vm.alloc_with(class, Native::Shared(picture)))
+    Value::Object(vm.alloc_with(class, Native::Shared(Rc::new(picture))))
 }
 
 fn rect_arg(vm: &mut Vm, value: &Value, name: &str) -> Res<[i32; 4]> {
@@ -250,7 +291,7 @@ fn init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
             transparent: source.transparent,
             disposed: false,
         };
-        vm.get_mut(*object).native = Native::Shared(Rc::new(RefCell::new(copy)));
+        vm.get_mut(*object).native = Native::Shared(Rc::new(Shared::new(copy)));
         return Ok(Value::Undefined);
     }
     let (width, height) = (int_arg(vm, args, 0, 0)?, int_arg(vm, args, 1, 0)?);
@@ -266,7 +307,7 @@ fn init(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let Some(surface) = surface else {
         return Err(vm.error("ArgumentError", 2015, "Invalid BitmapData."));
     };
-    vm.get_mut(*object).native = Native::Shared(Rc::new(RefCell::new(surface)));
+    vm.get_mut(*object).native = Native::Shared(Rc::new(Shared::new(surface)));
     Ok(Value::Undefined)
 }
 
@@ -284,7 +325,7 @@ fn copy_pixels(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     // Copying within one bitmap needs the old contents throughout.
     let copy;
     let borrowed;
-    let from: &Surface = if Rc::ptr_eq(&target, &source) {
+    let from: &Surface = if Arc::ptr_eq(&target, &source) {
         let old = source.borrow();
         copy = Surface { pixels: old.pixels.clone(), transparent: old.transparent, disposed: false };
         &copy
@@ -318,7 +359,7 @@ fn copy_pixels(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
             let start = (y * from.pixels.width() as i32 + first) as usize * 4;
             let place = (ty * to.pixels.width() as i32 + first + shift) as usize * 4;
             let length = (last - first) as usize * 4;
-            to.pixels.data_mut()[place..place + length]
+            to.data_mut()[place..place + length]
                 .copy_from_slice(&from.pixels.data()[start..start + length]);
             continue;
         }
@@ -384,12 +425,12 @@ fn draw(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
         let pixels = if color == ColorTransform::default() {
             source.pixels.clone()
         } else {
-            tint(&source.pixels, color)
+            Arc::new(tint(&source.pixels, color))
         };
-        layer.draw_pixmap(0, 0, pixels.as_ref(), &paint, to_pixels, None);
+        layer.draw_pixmap(0, 0, (*pixels).as_ref(), &paint, to_pixels, None);
     } else if let Some(id) = node {
         let view = to_pixels.pre_scale(0.05, 0.05);
-        crate::draw_inside(player(vm), id, &mut layer, view, color, None);
+        crate::scene::draw_inside(player(vm), id, &mut layer, view, color);
     }
     if !clip.is_nothing() {
         let rect = rect_arg(vm, &clip, "clipRect")?;
@@ -403,7 +444,7 @@ fn draw(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     }
     let paint = PixmapPaint { blend_mode: blend, ..PixmapPaint::default() };
     let mut target = target.borrow_mut();
-    target.pixels.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+    Arc::make_mut(&mut target.pixels).draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
     Ok(Value::Undefined)
 }
 
@@ -598,7 +639,7 @@ fn noise(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     let gray = arg(args, 4).to_bool();
     let target = own(vm, this)?;
     let mut target = target.borrow_mut();
-    for pixel in target.pixels.data_mut().as_chunks_mut::<4>().0 {
+    for pixel in target.data_mut().as_chunks_mut::<4>().0 {
         let mut next = || low + next_random(&mut seed) % (high - low + 1);
         let color = if gray {
             let v = next();
@@ -779,7 +820,7 @@ fn compare(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     if first.pixels.height() != second.pixels.height() {
         return Ok(Value::Int(-4));
     }
-    let mut result = first.pixels.clone();
+    let mut result = Pixmap::clone(&first.pixels);
     let mut same = true;
     let others = second.pixels.data().as_chunks::<4>().0;
     for (pixel, other) in result.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(others) {
@@ -797,8 +838,8 @@ fn compare(vm: &mut Vm, this: &Value, args: &[Value]) -> Res<Value> {
     if same {
         return Ok(Value::Int(0));
     }
-    let surface = Surface { pixels: result, transparent: true, disposed: false };
-    Ok(wrap(vm, Rc::new(RefCell::new(surface))))
+    let surface = Surface { pixels: Arc::new(result), transparent: true, disposed: false };
+    Ok(wrap(vm, Shared::new(surface)))
 }
 
 pub fn register(vm: &mut Vm) {
@@ -824,7 +865,7 @@ pub fn register(vm: &mut Vm) {
                 let old = picture.borrow();
                 Surface { pixels: old.pixels.clone(), transparent: old.transparent, disposed: false }
             };
-            Ok(wrap(vm, Rc::new(RefCell::new(copy))))
+            Ok(wrap(vm, Shared::new(copy)))
         })
         .method("dispose", |vm, t, _| {
             if let Some(picture) = picture_of(vm, t)
@@ -832,7 +873,7 @@ pub fn register(vm: &mut Vm) {
             {
                 let mut surface = picture.borrow_mut();
                 surface.disposed = true;
-                surface.pixels = small;
+                surface.pixels = Arc::new(small);
             }
             Ok(Value::Undefined)
         })
@@ -891,11 +932,11 @@ pub fn register(vm: &mut Vm) {
             let rect = rect_arg(vm, &arg(a, 1), "sourceRect")?;
             let [dx, dy] = geom::fields::<2>(vm, &arg(a, 2)).map(|n| n as i32);
             let filter = crate::filters::read(vm, &arg(a, 3))?;
-            let mut layer = source.borrow().pixels.clone();
+            let mut layer = Pixmap::clone(&source.borrow().pixels);
             if let Some(filter) = filter {
                 crate::filters::apply(&mut layer, &filter, 1.0, 1.0);
             }
-            let layer = Surface { pixels: layer, transparent: true, disposed: false };
+            let layer = Surface { pixels: Arc::new(layer), transparent: true, disposed: false };
             let mut target = target.borrow_mut();
             let [left, top, right, bottom] = layer.clip(rect);
             for y in top..bottom {
@@ -1001,7 +1042,7 @@ pub fn register(vm: &mut Vm) {
                 let class = stage::linked_class(vm, library, character)?;
                 let base = vm.native_class("BitmapData");
                 let class = class.filter(|c| vm.is_subclass(*c, base)).unwrap_or(base);
-                let data = Value::Object(vm.alloc_with(class, Native::Shared(picture)));
+                let data = Value::Object(vm.alloc_with(class, Native::Shared(Rc::new(picture))));
                 crate::events::set(vm, this, "\0data", data.clone())?;
                 Ok(data)
             },
@@ -1060,7 +1101,7 @@ mod tests {
                 let mut theirs = ours.clone();
                 let mut color = ColorTransform::default();
                 color.multiply[3] = opacity;
-                assert!(blit(&picture, &mut ours, place, smooth, color, mask));
+                assert!(blit(&picture, &mut ours.as_mut(), place, smooth, color, mask));
                 let quality =
                     if smooth { tiny_skia::FilterQuality::Bilinear } else { tiny_skia::FilterQuality::Nearest };
                 let paint = PixmapPaint { opacity, quality, ..PixmapPaint::default() };

@@ -2,6 +2,7 @@ mod audio;
 mod keys;
 mod playback;
 mod saves;
+mod screen;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -13,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 use playback::Playback;
-use rp_core::{Input, KeyEffect, Machine, meter};
+use rp_core::{Fit, Input, KeyEffect, Machine, meter};
+use screen::{Picture, Screen};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -126,15 +128,17 @@ fn play(path: &str, mut watch: Option<Watch>) -> Result<()> {
     let data = read(path)?;
     let folder = saves::Folder::new(path, &data);
     let mut machine = load(&data, path, folder.read())?;
-    let (width, height) = machine.size();
+    let size = machine.size();
     let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
     let options = WindowOptions {
         resize: true,
-        scale: if width <= 160 { Scale::X8 } else { Scale::X1 },
+        scale: if size.0 <= 160 { Scale::X8 } else { Scale::FitScreen },
+        // Pictures are painted at the size of the window, so nothing stretches
+        // except for a moment while the size changes.
         scale_mode: ScaleMode::AspectRatioStretch,
         ..WindowOptions::default()
     };
-    let mut window = Window::new(&format!("{name} - RustPlayer"), width, height, options)?;
+    let mut window = Window::new(&format!("{name} - RustPlayer"), size.0, size.1, options)?;
     window.set_target_fps(0);
     let mut speaker = open_speaker(machine.as_mut()).unwrap_or_else(|error| {
         eprintln!("Playing without sound: {error}");
@@ -142,20 +146,17 @@ fn play(path: &str, mut watch: Option<Watch>) -> Result<()> {
     });
     let mut retry = None;
     let mut next = Instant::now();
-    let mut catch_up = CatchUp::default();
+    let mut screen = Screen::new()?;
+    // The window keeps using the memory of the last picture it was given.
+    let mut shown: Option<Picture> = None;
     let mut input = Input::default();
     while window.is_open() && !window.is_key_down(Key::Escape) {
-        read_input(&window, &mut input);
+        read_input(&window, size, &mut input);
         let now = Instant::now();
         if now >= next {
             let frame = Duration::from_secs_f64(1.0 / machine.frame_rate());
-            let shown = !catch_up.should_skip(now - next, frame);
-            if shown {
-                machine.run_frame(&input)?;
-            } else {
-                machine.skip_frame(&input)?;
-                catch_up.skipped(now.elapsed(), frame);
-            }
+            machine.advance(&input)?;
+            screen.show(machine.scene());
             input = Input { mouse: input.mouse, mouse_down: input.mouse_down, ..Input::default() };
             if speaker.as_ref().is_some_and(audio::Speaker::is_lost) {
                 speaker = None;
@@ -170,52 +171,30 @@ fn play(path: &str, mut watch: Option<Watch>) -> Result<()> {
                 println!("{line}");
             }
             folder.write(machine.saves(false));
-            if shown {
-                let _span = meter::part("show the picture in the window");
-                window.update_with_buffer(machine.framebuffer(), width, height)?;
-            } else {
-                window.update();
-            }
             if let Some(watch) = &mut watch {
-                watch.frame(shown, now.elapsed(), machine.frame_rate())?;
+                watch.frame(now.elapsed(), machine.frame_rate(), window.get_size())?;
             }
             // Keep a steady pace, but do not rush to catch up after a stall.
             next = (next + frame).max(now.checked_sub(frame * 3).unwrap_or(now));
         } else {
             // Wake up often enough that no key press or click is missed.
-            std::thread::sleep((next - now).min(Duration::from_millis(4)));
+            std::thread::sleep((next - now).min(Duration::from_millis(1)));
+        }
+        if let Some(picture) = screen.update(window.get_size())? {
+            if let Some(watch) = &mut watch {
+                watch.painted(picture.time);
+            }
+            let _span = meter::part("show the picture in the window");
+            window.update_with_buffer(&picture.pixels, picture.size.0, picture.size.1)?;
+            if let Some(old) = shown.replace(picture) {
+                screen.recycle(old);
+            }
+        } else {
             window.update();
         }
     }
     folder.write(machine.saves(true));
     Ok(())
-}
-
-/// Leaves out drawing some frames when that lets the game keep its speed.
-#[derive(Default)]
-struct CatchUp {
-    in_a_row: u32,
-    /// Frames to go before trying again, after it did not help.
-    pause: u32,
-}
-
-impl CatchUp {
-    fn should_skip(&mut self, behind: Duration, frame: Duration) -> bool {
-        self.pause = self.pause.saturating_sub(1);
-        let skip = behind >= frame && self.in_a_row < 2 && self.pause == 0;
-        if !skip {
-            self.in_a_row = 0;
-        }
-        skip
-    }
-
-    fn skipped(&mut self, took: Duration, frame: Duration) {
-        self.in_a_row += 1;
-        // The scripts alone are too slow, so fewer pictures gain nothing.
-        if took > frame.mul_f64(0.7) {
-            self.pause = 30;
-        }
-    }
 }
 
 /// Writes a report about every ten seconds of play.
@@ -225,6 +204,7 @@ struct Watch {
     since: Instant,
     frames: u32,
     shown: u32,
+    painting: Duration,
     busy: Duration,
     slowest: Duration,
 }
@@ -235,12 +215,25 @@ impl Watch {
         let now = Instant::now();
         let zero = Duration::ZERO;
         let file = File::create(path)?;
-        Ok(Self { file, start: now, since: now, frames: 0, shown: 0, busy: zero, slowest: zero })
+        Ok(Self {
+            file,
+            start: now,
+            since: now,
+            frames: 0,
+            shown: 0,
+            painting: zero,
+            busy: zero,
+            slowest: zero,
+        })
     }
 
-    fn frame(&mut self, shown: bool, busy: Duration, rate: f64) -> Result<()> {
+    fn painted(&mut self, time: Duration) {
+        self.shown += 1;
+        self.painting += time;
+    }
+
+    fn frame(&mut self, busy: Duration, rate: f64, size: (usize, usize)) -> Result<()> {
         self.frames += 1;
-        self.shown += shown as u32;
         self.busy += busy;
         self.slowest = self.slowest.max(busy);
         let passed = self.since.elapsed().as_secs_f64();
@@ -251,20 +244,25 @@ impl Watch {
         let each = |time: Duration| time.as_secs_f64() * 1000.0 / frames;
         writeln!(
             self.file,
-            "Second {:.0}: {:.1} of {rate:.0} frames a second, {:.1} shown, {:.1} ms each, slowest {:.0} ms",
+            "Second {:.0}: {:.1} of {rate:.0} frames a second, {:.1} shown at {} x {}. \
+             Scripts {:.1} ms each, slowest {:.0} ms. Painting {:.1} ms each, meanwhile.",
             self.start.elapsed().as_secs_f64(),
             frames / passed,
             self.shown as f64 / passed,
+            size.0,
+            size.1,
             each(self.busy),
             self.slowest.as_secs_f64() * 1000.0,
+            self.painting.as_secs_f64() * 1000.0 / self.shown.max(1) as f64,
         )?;
+        writeln!(self.file, "Several threads draw at the same time. Their times are added up here:")?;
         for entry in meter::take().iter().take(45) {
             let calls = entry.count as f64 / frames;
             writeln!(self.file, "{:9.3} ms {calls:9.1} x  {}", each(entry.time), entry.name)?;
         }
         writeln!(self.file)?;
         (self.since, self.frames, self.shown) = (Instant::now(), 0, 0);
-        (self.busy, self.slowest) = (Duration::ZERO, Duration::ZERO);
+        (self.busy, self.slowest, self.painting) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         Ok(())
     }
 }
@@ -274,13 +272,13 @@ fn open_speaker(machine: &mut dyn Machine) -> Result<Option<audio::Speaker>> {
 }
 
 /// Adds what happened since the last look.
-fn read_input(window: &Window, input: &mut Input) {
+fn read_input(window: &Window, size: (usize, usize), input: &mut Input) {
     input.keypad = 0;
     for (bit, key) in KEYPAD.iter().enumerate() {
         input.keypad |= (window.is_key_down(*key) as u16) << bit;
     }
-    if let Some(position) = window.get_mouse_pos(MouseMode::Clamp) {
-        input.mouse = position;
+    if let Some(position) = window.get_unscaled_mouse_pos(MouseMode::Clamp) {
+        input.mouse = Fit::new(size, window.get_size()).to_game(size, position);
     }
     let down = window.get_mouse_down(MouseButton::Left);
     input.clicked |= down && !input.mouse_down;

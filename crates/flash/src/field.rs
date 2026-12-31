@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rp_avm2::builtins::{arg, int_arg, nothing, number_arg, text_arg};
 use rp_avm2::{Kind as Type, NativeFn, Res, Str, Value, Vm};
@@ -43,7 +44,7 @@ pub struct TextBox {
     pub selection: (usize, usize),
     fonts: Fonts,
     layout: RefCell<Option<Rc<Layout>>>,
-    drawing: RefCell<Option<Rc<Drawing>>>,
+    drawing: RefCell<Option<Arc<Drawing>>>,
 }
 
 impl TextBox {
@@ -163,7 +164,7 @@ impl TextBox {
         self.letters.iter().map(|l| l.0).collect()
     }
 
-    pub fn drawing(&self, focused: bool) -> Rc<Drawing> {
+    pub fn drawing(&self, focused: bool) -> Arc<Drawing> {
         if !focused && let Some(drawing) = &*self.drawing.borrow() {
             return drawing.clone();
         }
@@ -181,9 +182,9 @@ impl TextBox {
         );
         if focused {
             self.add_caret(&layout, &mut drawing);
-            return Rc::new(drawing);
+            return Arc::new(drawing);
         }
-        let drawing = Rc::new(drawing);
+        let drawing = Arc::new(drawing);
         *self.drawing.borrow_mut() = Some(drawing.clone());
         drawing
     }
